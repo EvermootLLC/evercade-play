@@ -6,6 +6,16 @@ const games = [
   ['Left2Die: Revived','Left2Die']
 ]
 const rack=document.querySelector('#rack'), panel=document.querySelector('#session')
+// Each game has its own document. Keep press-and-hold on its play surface
+// while leaving native editing available in any text fields.
+function protectPlaySurface(doc){
+  for(const event of ['selectstart','contextmenu','dragstart']){
+    doc.addEventListener(event,e=>{
+      if(!e.target.closest?.('input,textarea,[contenteditable=true]'))e.preventDefault()
+    },true)
+  }
+}
+protectPlaySurface(document)
 let selected=0, frame
 function select(i){
   selected=(i+games.length)%games.length
@@ -31,9 +41,14 @@ function launch(){
   frame=document.createElement('iframe')
   frame.title=games[selected][0]
   const ownsEscape=games[selected][1]==='Left2Die'
-  document.querySelector('#back').textContent=ownsEscape?'◀ EVERCADE':'◀ EVERCADE   [ESC]'
+  document.querySelector('#back').textContent=ownsEscape||matchMedia('(pointer:coarse)').matches?'◀ EVERCADE':'◀ EVERCADE   [ESC]'
   frame.allowFullscreen=true
   frame.onload=()=>{
+    const doc=frame.contentDocument
+    protectPlaySurface(doc)
+    const guard=doc.createElement('style')
+    guard.textContent='*:not(input,textarea,[contenteditable=true]){-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;-webkit-tap-highlight-color:transparent}'
+    doc.head.append(guard)
     frame.contentWindow.addEventListener('keydown',e=>{
       // Revived uses Escape for pause, rebinding and submenu navigation.
       if(ownsEscape&&frame.contentDocument.querySelector('main')?.dataset.screen!=='home')return
