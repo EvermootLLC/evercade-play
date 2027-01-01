@@ -60,7 +60,7 @@ video{object-fit:fill;pointer-events:none;background:#060710}video[hidden]{displ
 <h2 id="heading">Controls</h2>
 <div class="row"><button id="desktopMode">PC</button><button id="touchMode">Mobile</button></div>
 <p id="help"></p>
-<div class="row"><button id="mute"></button><button id="expand">Full screen</button></div>
+<div class="row"><button id="mute"></button><button id="tips"></button><button id="expand">Full screen</button></div>
 <p id="profile"></p>
 <div class="row"><button id="exportSave">Export save</button><button id="importSave">Import save</button></div>
 <input type="file" hidden id="saveFile" accept="application/json,.json">
@@ -4619,6 +4619,9 @@ var worldLayout, drawWorld, resetWorldMotion, stepWorldMotion
     get leftToClear(){
       return Math.max(0,this.quota-this.waveCount)+this.enemies.filter(e=>e.hp>0).length;
     }
+    get incoming(){
+      return Math.max(0,this.quota-this.waveCount)+this.enemies.filter(e=>e.hp>0&&e.age<0).length;
+    }
     clearShots() {
       for(const s of this.shots)if(s.hostile&&!s.dead)this.effect('hit',s.x,s.y,9,.16);
       this.shots=this.shots.filter(s=>!s.hostile);
@@ -4862,9 +4865,13 @@ var worldLayout, drawWorld, resetWorldMotion, stepWorldMotion
       const reach=35+(p.spell==='Wind'?12:0);
       for(const e of this.enemies)this.strike(e,reach);
       for(const s of this.shots) {
-        if(s.hostile && (s.x-p.x)*p.face>=0 && (s.x-p.x)*p.face<=reach && Math.abs(s.y-p.y+16)<18){
+        if(!s.dead && s.hostile && (s.x-p.x)*p.face>=0 && (s.x-p.x)*p.face<=reach && Math.abs(s.y-p.y+16)<18){
           s.dead=true;
           this.effect('block',s.x,s.y,14);
+          if(this.parrySwing!==p.swing){
+            this.parrySwing=p.swing;
+            sound('parry');
+          }
         }
       }
     }
@@ -5807,9 +5814,9 @@ function music(name=track){
 function sfx(event){
  if(!audioCtx||!save.sound||!activated)return
  const specs={jump:[190,690,.15],swing:[550,68,.115],hit:[150,50,.07],kill:[280,48,.17],hurt:[270,55,.31],card:[540,1370,.27],rupee:[1290,1900,.08],spring:[129,990,.19],shoot:[980,215,.11],wave:[90,260,.19],tap:[650,380,.07],buy:[610,1590,.22],error:[134,77,.2],block:[990,670,.11],win:[370,1240,.5]}
- const [a,b,d]=specs[event]||specs.tap
+ const [a,b,d]=event==='parry'?[1560,2170,.13]:specs[event]||specs.tap
  const o=audioCtx.createOscillator(),g=audioCtx.createGain(),now=audioCtx.currentTime
- o.type=['swing','kill','hurt'].includes(event)?'sawtooth':event==='jump'?'triangle':'square'
+ o.type=['swing','kill','hurt'].includes(event)?'sawtooth':['jump','parry'].includes(event)?'triangle':'square'
  o.frequency.setValueAtTime(a,now);o.frequency.exponentialRampToValueAtTime(b,now+d)
  g.gain.setValueAtTime(.0001,now);g.gain.exponentialRampToValueAtTime(.038,now+.007);g.gain.exponentialRampToValueAtTime(.0001,now+d)
  o.connect(g).connect(audioCtx.destination);o.start();o.stop(now+d+.02)
@@ -6617,7 +6624,7 @@ function drawArena(b){
  // Keep pickup magic on a separate surface below the combatants. The
  // friendly projectile sprites and the HUD each have their own draw order.
  const death=b.defeatAt==null?0:Math.max(0,clock-b.defeatAt)
- const elapsed=b.defeatAt!=null?death:b.result&&state==='award'?age:b.result&&state!=='battle'?1:0
+ const elapsed=b.defeatAt!=null?death:b.result&&state==='results'?age:b.result&&state!=='battle'?1:0
  let magic=false
  function magicLayer(){
   if(!magic){magicCtx.clearRect(0,0,480,360);magic=true}
@@ -6698,6 +6705,9 @@ const missions=D.missions.map((obj,id)=>{
  if(id===9)m.description='Defeat 8 Eye Brothers, two at a time'
  return m
 })
+function missionGoal(m){
+ return m.id===3?'Collect 5 cards in 20 seconds, then clear all enemies':m.description
+}
 const difficulties=['Easy','Normal','Hard'], keyName='everplay.spellsword.v1'
 const countInt=value=>Number.isSafeInteger(value)&&value>=0
 const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
@@ -6847,14 +6857,15 @@ function advanceFinalBeat(b,dt){
  }
 }
 function showOutcome(b){
- go(save.hints||b.result==='win'?'award':'results')
+ go('results')
  sfx(b.result==='win'?'win':'error')
 }
 function nextRun(){
  const m=battle.m
  if(battle.result!=='win'){newRun(m,true);return}
  if(m.index===19){world=m.arena;mode='missions';battle=null;music('title');go('maps');return}
- selected=m.id+1;go('next')
+ selected=m.id+1
+ newRun(missions[selected])
 }
 let pausedFrom='battle',pausedAge=0
 function setPause(){
@@ -6876,7 +6887,9 @@ function pauseAction(i){
 function chooseMenu(){
  const idx=mod(choice,6)
  if(idx<2){
-  mode=idx===0?'missions':'endless';world=0;go('maps')
+  mode=idx===0?'missions':'endless';world=0
+  if(idx===0&&!save.cleared.length)chooseTile(0)
+  else go('maps')
  }else if(idx===2)enterItems()
  else if(idx===3)go('scores')
  else if(idx===4){achievementPage=0;go('achievements')}
@@ -6900,7 +6913,6 @@ function back(){
  case 'confirm':go('grid');break
  case 'ready':case 'battle':case 'pause':setPause();break
  case 'dialog':case 'results':title();break
- case 'award':case 'next':go('results');break
  case 'items':leaveItems();break
  }
 }
@@ -6912,12 +6924,15 @@ function tick(dt){
  else if(state==='ready'&&age>=1.27)go('battle')
  else if(state==='battle'){
   if(battle.finalBeat)return advanceFinalBeat(battle,dt)
-  const wave=battle.wave,kills=battle.stats.kills
+  const wave=battle.wave,kills=battle.stats.kills,cleanup=battle.cleanup
   battle.step(dt,readKeys())
   if(battle.result)finishRun(battle.stats.kills>kills)
+  else if(!cleanup&&battle.cleanup&&typeof announce==='function')announce(clearGoal(battle))
   else if(wave!==battle.wave&&typeof announce==='function')announce('Wave '+wave+' clear. Wave '+battle.wave+'.')
- }else if(state==='award'&&age>(battle.result==='win'?3.1:4.2))go('results')
- else if(state==='next'&&age>=2.15)newRun(missions[selected])
+ }
+}
+function clearGoal(b){
+ return 'Clear all enemies. '+(b.leftToClear-b.incoming)+' active, '+b.incoming+' incoming.'
 }
 let last=0,acc=0
 function update(now){
@@ -6992,7 +7007,7 @@ function drawMapCard(a,x,y,scale){
   label('Clear mission 10 in',0,15,18,gold);label(D.arenas[a-1],0,41,20)
  }else if(mode==='missions'){
   label('Missions '+(m.index+1)+'/20',0,4,19)
-  lines(m.description,0,30,238,15,'center',gold)
+  lines(missionGoal(m),0,30,238,15,'center',gold)
   if(save.cleared.includes(m.id))label('All rewards claimed',0,71,16,pale)
   else{label('Reward:',0,62,15);label(rewardText(m),0,82,15,pale)}
  }else{
@@ -7030,9 +7045,9 @@ function drawGrid(){
 }
 function missionBox(m,play){
  dim(.62)
- const wide=m.description.length>37,height=wide?96:78,w=wide?334:284,y=217-height
+ const wide=missionGoal(m).length>37,height=wide?96:78,w=wide?334:284,y=217-height
  box(240-w/2,y,w,height)
- lines((play?'':'#'+String(m.index+1).padStart(2,'0')+'-')+m.description,240,y+(wide?25:19),w-13,15,'center',gold)
+ lines((play?'':'#'+String(m.index+1).padStart(2,'0')+'-')+missionGoal(m),240,y+(wide?25:19),w-13,15,'center',gold)
  if(save.cleared.includes(m.id)){
   label('Replay',240,181,15)
   label('Reward already claimed',240,202,15,pale)
@@ -7079,10 +7094,17 @@ function drawHud(b){
  const p=b.p,m=b.m
  const heartStep=Math.min(30,172/Math.max(1,p.maxHp-1))
  for(let i=0;i<p.maxHp;i++)ctx.drawImage(img(i<p.hp?'worlds/heart':'worlds/empty'),9+heartStep*i,9,28,23)
- blit(m.type==='wave'||m.type==='survive'?'wave':m.type==='kills'||m.type==='clear'?'kills':'cards',215,5,22,26)
- const cnt=Math.floor(b.progress)+(m.target?'/'+m.target:'')
- numberRow(cnt,240,14.5,1.85)
- if(b.remaining!==null)label(b.remaining.toFixed(2),250,40,17,b.remaining<=5?'#ff382a':'#fff')
+ if(b.cleanup&&!b.result){
+  const total=b.leftToClear,incoming=b.incoming
+  box(188,3,160,45,'#263852','#edc66e')
+  label('Clear all  ·  '+total+' left',268,16,16,gold,'center',147)
+  label((total-incoming)+' active  /  '+incoming+' incoming',268,34,13,pale,'center',147)
+ }else{
+  blit(m.type==='wave'||m.type==='survive'?'wave':m.type==='kills'||m.type==='clear'?'kills':'cards',215,5,22,26)
+  const cnt=Math.floor(b.progress)+(m.target?'/'+m.target:'')
+  numberRow(cnt,240,14.5,1.85)
+  if(b.remaining!==null)label(b.remaining.toFixed(2),250,40,17,b.remaining<=5?'#ff382a':'#fff')
+ }
  if(p.buff>0){
   ctx.drawImage(cardArt(p.spell),411-Math.max(2,9*Math.abs(Math.cos(b.time*5))),3,Math.max(4,18*Math.abs(Math.cos(b.time*5))),28)
   numberRow(p.buff.toFixed(2),441,16.5,1.55,true)
@@ -7091,8 +7113,8 @@ function drawHud(b){
  if(b.result)return
  if(state==='battle'&&!b.tutorial&&b.forest!==1){
   const left=b.leftToClear??b.enemies.length
-  if(b.cleanup||m.type!=='cards'&&m.type!=='survive'&&(b.clearTime>0||(b.groupFull&&left>0&&left<=3))){
-   const msg=b.cleanup?'Clear all  ·  '+left+' left':b.clearTime>0?'Wave '+b.wave+' clear':'Wave '+b.wave+'  ·  '+left+' left'
+  if(!b.cleanup&&m.type!=='cards'&&m.type!=='survive'&&(b.clearTime>0||(b.groupFull&&left>0&&left<=3))){
+   const msg=b.clearTime>0?'Wave '+b.wave+' clear':'Wave '+b.wave+'  ·  '+left+' left'
    ctx.fillStyle='#121729c9';ctx.fillRect(10,35,110,20)
    ctx.fillStyle=b.clearTime?'#96ef8a':gold;ctx.fillRect(10,35,2,20)
    label(msg,66,45,13,b.clearTime?'#96ef8a':gold,'center',98)
@@ -7143,44 +7165,6 @@ function failureHint(b){
    b.lastDamage==='bee'||b.lastDamage==='bat'?'Watch for the warning at the edge.\nFace the swarm and hold attack.':
    'Enemies are dangerous in melee. Trust in the\nranged spells triggered by collecting spell cards!'
 }
-function drawAward(b){
- const win=b.result==='win',m=b.m
- const y=win?124:111,h=win?139:184
- ctx.save()
- if(win){
-  ctx.save();ctx.translate(240,215);ctx.rotate(clock*.52)
-  for(let i=0;i<9;i++){
-   ctx.rotate(TAU/9);ctx.fillStyle='rgba(255,255,234,.075)'
-   ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(360,19);ctx.lineTo(360,115);ctx.fill()
-  }
-  ctx.restore()
- }
- ctx.fillStyle='#1c203bcc';ctx.fillRect(0,y,480,h)
- ctx.fillStyle='#fffcad';for(const line of [y,y+45,y+h])ctx.fillRect(0,line,480,1.5)
- label(win?'Mission Clear!':m.type==='endless'?'Game Over':'Mission failed!',240,y+23,21,gold)
- if(win){
-  label(newClear?'Reward':'Replay complete',240,y+61,18)
-  if(m.rewardType==='card')ctx.drawImage(cardArt(m.value),232,201,15,29)
-  else if(m.rewardType==='item'){
-   const i=D.items.findIndex(v=>v.name===m.value)
-   if(i===9)blit('wood',222,201)
-   else ctx.drawImage(img('shop/icons'),654,120*i+32,88,76,220,192,40,40)
-  }else if(m.rewardType==='rupees')gem(240,215,27)
-  else label(m.value,240,216,21,pale)
-  const message=['Freeze your enemies with the Ice Card!','You get 50 rupees, yay!','75 more rupees. Cool!','Subdue your enemies with the Poison Card!','With 100 more Rupees, you can eat tonight!',"You've found a new helmet!"][m.id]||m.reward
-  label(newClear?message:'Mission already cleared',240,249,15,gold)
- }else{
-  label(b.result==='timeout'?'Time up':'Hint',240,174,18)
-  if(b.lastDamage==='fall'&&m.arena===1)ctx.drawImage(img('ui/spring'),177,221,65,34)
-  else if(b.lastDamage==='fall'&&m.arena===2)ctx.drawImage(img('worlds/seesaw'),159,242,84,9)
-  else if(b.lastDamage==='mace')ctx.drawImage(img('worlds/mace'),189,209,43,43)
-  else ctx.drawImage(img('forest/slime3'),187,227,46,30)
-  ctx.drawImage(heroFrames.plain.jump.body,3,7,29,36,246,188,54,67)
-  lines(failureHint(b),240,272,438,15,'center',gold)
-  button('Never show again',414,19,131,37)
- }
- ctx.restore()
-}
 function drawResults(b){
  dim(.46)
  const won=b.result==='win',m=b.m,endless=m.type==='endless'
@@ -7207,13 +7191,25 @@ function drawResults(b){
   label('+'+reward+'rp',301,158,14,'#fff','right',61,'f1')
  }
  if(won&&m.index===19)button('Arenas',239,206,132,40)
+ if(won||save.hints){
+  box(30,238,420,64,'#263852',won?'#ffd775':'#78bfcb')
+  if(won){
+   const next=m.index===19?'Arena complete':'Next  ·  '+missionGoal(missions[m.id+1])
+   label(newClear?'Earned  ·  '+m.reward:'Replay  ·  Reward already claimed',240,254,17,gold,'center',398)
+   lines(next,240,280,397,14,'center',pale)
+  }else{
+   label(b.result==='timeout'?'Time up':'Tip',240,252,15,gold)
+   lines(failureHint(b),240,279,398,14,'center',pale)
+  }
+ }
  if(earned.length){
   const names=earned.map(a=>a.name+(endless&&a.reward?' ('+a.reward+')':''))
   const split=names.join('  +  ').length>32?Math.ceil(names.length/2):names.length
   const rows=[names.slice(0,split),names.slice(split)].filter(row=>row.length)
-  box(98,251,284,54+(rows.length-1)*20)
-  label(earned.length>1?'Achievements unlocked':'Achievement unlocked',240,266,13,pale)
-  rows.forEach((row,i)=>label(row.join('  +  '),240,287+i*20,17,gold,'center',259))
+  const y=won||save.hints?304:246
+  box(30,y,420,36+(rows.length-1)*16)
+  label(earned.length>1?'Achievements unlocked':'Achievement unlocked',240,y+10,12,pale)
+  rows.forEach((row,i)=>label(row.join('  +  '),240,y+25+i*16,14,gold,'center',400))
  }
  ctx.restore()
 }
@@ -7221,7 +7217,7 @@ function drawPause(){
  const m=battle.m
  dim();box(99,42,282,271)
  label('Paused',240,68,25,gold)
- lines(m.description,240,99,253,15)
+ lines(battle.cleanup?clearGoal(battle):missionGoal(m),240,96,253,14)
  label('Wave '+battle.wave+'     Cards '+battle.stats.cards+'     Kills '+battle.stats.kills,240,127,15,pale)
  ;['Resume','Restart','To Title'].forEach((s,i)=>button(s,240,162+42*i,169,36,pauseChoice===i))
  label(mobile?'Hold sword to attack. Tap jump twice.':'Left click / Z  Attack     X  Jump     F  Full screen',240,288,13,'#eaffff','center',254)
@@ -7260,17 +7256,9 @@ function drawScreen(){
   drawArena(battle.finalBeat?.pose||battle)
   if(view==='pause')drawPause()
   const defeat=battle.defeatAt==null?1:clamp((clock-battle.defeatAt-.24)/.16,0,1)
-  if(view==='award'){
-   ctx.save()
-   if(battle.result==='win')ctx.globalAlpha=clamp((age-.18)/.2,0,1)
-   if(battle.result==='dead')ctx.globalAlpha=defeat
-   drawAward(battle)
-   ctx.restore()
-  }
-  if(view==='results'||view==='next'){
+  if(view==='results'){
    ctx.save();ctx.globalAlpha=defeat;drawResults(battle);ctx.restore()
   }
-  if(view==='next')missionBox(missions[selected],false)
  }else{
   drawTitle()
   if(view==='maps')drawMaps()
@@ -7313,7 +7301,7 @@ let mobile=false,pendingSave=null,suspended=false,usingController=false
 const controllerHelp='Move with the stick or D-pad. Press the bottom button twice to double jump. Hold a side button to attack. Start pauses.'
 const counted=(n,noun)=>n+' '+noun+(n===1?'':'s')
 function objective(m){
- const text=m.description.replace(/\s+$/,'')
+ const text=missionGoal(m).replace(/\s+$/,'')
  const limit=m.limit&&!/\bseconds?\b/i.test(text)?' Time limit is '+counted(m.limit,'second')+'.':''
  return text+(/[.!?]$/.test(text)?'':'.')+limit
 }
@@ -7347,9 +7335,12 @@ function describeResults(){
  const bonus=won?(newClear?'First clear earned '+b.m.reward+'. ':'Reward already claimed. '):''
  const best=b.m.type==='endless'?D.arenas[b.m.arena]+'. '+difficulties[b.m.difficulty]+'. Wave '+b.wave+'. '+
   (b.newBest?'New record. ':'')+'Best '+counted(save.scores[b.m.arena*3+b.m.difficulty],'card')+'. ':''
+ const upcoming=won&&b.m.index<19?missions[b.m.id+1]:null
+ const next=upcoming?'Next mission. '+objective(upcoming)+' '+(upcoming.rewardType==='rupees'&&!save.cleared.includes(upcoming.id)?'First clear reward is '+upcoming.reward+'. ':''):''
+ const tip=!won&&save.hints?failureHint(b).replace(/\s+/g,' ')+' ':''
  return outcome+battleCounts(b)+best+'Picked up '+counted(b.stats.rupees,'rupee')+'. '+bonus+
   'Wallet contains '+counted(save.rp,'rupee')+'. '+achievements+
-  'Left for Items. Right for title. Confirm to '+action+'.'
+  next+tip+'Left for Items. Right for title. Confirm to '+action+'.'
 }
 function screenName(){
  switch(state){
@@ -7360,15 +7351,12 @@ function screenName(){
   const best=save.scores[world*3+difficulty]
   return 'Endless. '+difficulties[difficulty]+'. '+D.arenas[world]+'. '+(best===undefined?'Unplayed.':'Best '+counted(best,'card')+'.')
  }
- case 'grid':case 'confirm':case 'next':return describeMission()
+ case 'grid':case 'confirm':return describeMission()
  case 'items':return itemShop.summary()
  case 'dialog':return battle.m.lines[dialogLine]
  case 'ready':return 'Ready. '+objective(battle.m)
- case 'battle':return objective(battle.m)+' '+(usingController?controllerHelp:mobile?mobileHelp:desktopHelp)
- case 'pause':return 'Paused. '+['Resume','Restart','To Title'][pauseChoice]+'. '+counted(battle.p.hp,'heart')+'. Wave '+battle.wave+'. '+battleCounts(battle)+objective(battle.m)
- case 'award':
-  if(battle.result==='win')return 'Mission clear. '+(newClear?'Reward. '+battle.m.reward+'.':'Reward already claimed.')
-  return (battle.result==='timeout'?'Time up. ':'Run over. ')+failureHint(battle).replace(/\s+/g,' ')
+ case 'battle':return (battle.cleanup?clearGoal(battle):objective(battle.m))+' '+(usingController?controllerHelp:mobile?mobileHelp:desktopHelp)
+ case 'pause':return 'Paused. '+['Resume','Restart','To Title'][pauseChoice]+'. '+counted(battle.p.hp,'heart')+'. Wave '+battle.wave+'. '+battleCounts(battle)+(battle.cleanup?clearGoal(battle):objective(battle.m))
  case 'results':return describeResults()
  case 'achievements':return describeAchievements()
  case 'scores':return 'Leaderboards. Best cards on this device. '+D.arenas.map((name,a)=>
@@ -7378,6 +7366,7 @@ function screenName(){
  }
 }
 function screenChanged(){
+ document.body.dataset.evercadeTitle=String(state==='title'&&!settings.open)
  const active=state==='battle'||state==='ready'
  play.dataset.active=active?(mobile?'touch':'pc'):'menu'
  pad.hidden=!active||!mobile
@@ -7407,7 +7396,11 @@ function toggleFullscreen(){
  const pending=document.fullscreenElement?document.exitFullscreen?.():document.documentElement.requestFullscreen?.()
  pending?.catch(()=>{if(settings.open)saveMessage.textContent='Full screen unavailable in this browser.'})
 }
+const tipsButton=document.getElementById('tips')
+tipsButton.onclick=()=>{save.hints=!save.hints;persist();refreshOptions()}
 function refreshOptions(){
+ tipsButton.textContent=save.hints?'Tips on':'Tips off'
+ tipsButton.setAttribute('aria-pressed',String(save.hints))
  muteButton.textContent=save.sound?'Sound on':'Sound off'
  muteButton.setAttribute('aria-pressed',String(save.sound))
  expand.textContent=document.fullscreenElement?'Exit full screen':'Full screen'
@@ -7419,6 +7412,7 @@ function openOptions(){
  applySave.hidden=true;pendingSave=null
  saveMessage.textContent=storageOk?'':'Local storage unavailable. Export before closing.'
  settings.showModal()
+ document.body.dataset.evercadeTitle='false'
 }
 function closeOptions(){settings.close();clearInput();last=0}
 desktopMode.onclick=()=>layoutChoice(false)
@@ -7428,6 +7422,7 @@ expand.onclick=()=>{closeOptions();toggleFullscreen()}
 options.onclick=openOptions
 settings.addEventListener('close',()=>{
  if(settings.open)return
+ document.body.dataset.evercadeTitle=String(state==='title')
  last=0;pendingSave=null
  screenEl.focus({preventScroll:true})
 })
@@ -7517,10 +7512,8 @@ function select(){
  case 'dialog':age=0;nextDialog();break
  case 'ready':go('battle');break
  case 'pause':pauseAction(pauseChoice);break
- case 'award':go('results');break
  case 'results':nextRun();break
  case 'items':itemShop.accept();break
- case 'next':newRun(missions[selected]);break
  case 'credits':prologue();break
  case 'scores':back();break
  case 'achievements':moveMenu(1,0);break
@@ -7693,7 +7686,6 @@ function tap(x,y){
   else if(x>310&&x<414&&y>90&&y<147)title()
   else if(y>=176&&y<244&&x>=164&&x<316)nextRun()
   break
- case 'award':if(battle.result!=='win'&&x>341&&y<45){save.hints=false;persist()}go('results');break
  case 'items':itemClick(x,y);break
  case 'credits':if(y>242&&y<304&&x>175&&x<355)prologue();else back();break
  case 'achievements':if(x<83&&y<110)back();else if(y>=260)moveMenu(x>260?1:-1,0);break

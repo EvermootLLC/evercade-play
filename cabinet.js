@@ -40,8 +40,9 @@ function launch(){
   if(frame)return
   frame=document.createElement('iframe')
   frame.title=games[selected][0]
-  const ownsEscape=games[selected][1]==='Left2Die'
-  document.querySelector('#back').textContent=ownsEscape||matchMedia('(pointer:coarse)').matches?'◀ EVERCADE':'◀ EVERCADE   [ESC]'
+  const revived=games[selected][1].startsWith('Left2Die')
+  const back=document.querySelector('#back')
+  back.textContent='◀ EVERCADE'
   frame.allowFullscreen=true
   frame.onload=()=>{
     const doc=frame.contentDocument
@@ -49,16 +50,26 @@ function launch(){
     const guard=doc.createElement('style')
     guard.textContent='*:not(input,textarea,[contenteditable=true]){-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;-webkit-tap-highlight-color:transparent}'
     doc.head.append(guard)
-    frame.contentWindow.addEventListener('keydown',e=>{
-      // Revived uses Escape for pause, rebinding and submenu navigation.
-      if(ownsEscape&&frame.contentDocument.querySelector('main')?.dataset.screen!=='home')return
-      keys(e)
-    },true)
+    const target=revived?doc.querySelector('main'):doc.body
+    const updateLabel=()=>{
+      const atTitle=canExit()&&!matchMedia('(pointer:coarse)').matches
+      back.textContent=atTitle?'◀ EVERCADE   [ESC]':'◀ EVERCADE'
+    }
+    if(target)new MutationObserver(updateLabel).observe(target,{attributes:true,attributeFilter:['data-evercade-title','data-screen']})
+    updateLabel()
+    frame.contentWindow.addEventListener('keydown',keys,true)
     frame.focus()
   }
-  frame.src='./'+games[selected][1]+'/index.html'
+  frame.src='./'+games[selected][1]+'/index.html'+(revived?'':'?v=loop1')
   panel.hidden=false
   panel.append(frame)
+}
+function canExit(){
+  const doc=frame?.contentDocument
+  if(!doc||doc.querySelector('dialog[open]'))return false
+  return games[selected][1].startsWith('Left2Die')
+    ? doc.querySelector('main')?.dataset.screen==='home'
+    : doc.body?.dataset.evercadeTitle==='true'
 }
 function leave(){
   if(!frame)return
@@ -70,7 +81,12 @@ function leave(){
 function keys(e){
   if(!frame && e.target.closest?.('nav, footer') && (e.key==='Enter'||e.key===' '))return
   if(frame){
-    if(e.key==='Escape')leave()
+    // Active games own Escape for pause, settings and back navigation.
+    if(e.key==='Escape'&&!e.repeat&&canExit()){
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      leave()
+    }
     return
   }
   if(e.ctrlKey||e.metaKey||e.altKey)return
@@ -91,7 +107,11 @@ function keys(e){
   }
 }
 window.addEventListener('keydown',keys)
-document.querySelector('#back').onclick=leave
+document.querySelector('#back').onclick=()=>{
+  if(!frame)return
+  if(canExit()||confirm('Return to Evercade? Your current run will end.'))leave()
+  else frame.contentWindow.focus()
+}
 
 // Render the original game title art into each cartridge's display area.
 const sources=['buzz-cover.png','bill-title.png','Spellsword/assets/ui/title.png','attempts-title.png','left-revised.png']
@@ -182,4 +202,4 @@ stick.onclick=e=>{if(!e.detail)step(1)}
   btn.onclick=()=>keys({key:btn.dataset.pad,target:document.body,preventDefault(){}})
  }
 }
-
+
