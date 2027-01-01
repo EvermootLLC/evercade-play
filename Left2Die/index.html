@@ -48,7 +48,7 @@ THE SOFTWARE.
 <body>
 <main aria-label="Left2Die: Revived">
 <canvas id="world" width="1300" height="975"></canvas>
-<canvas id="ui" width="1300" height="974" aria-label="Move with WASD. Aim and shoot with the mouse or hold F for auto aim. Space to dodge. 1, 2 or 3 to switch. R to reload. Escape to pause."></canvas>
+<canvas id="ui" width="1300" height="974" aria-label="Move with WASD. Aim with the mouse and click to fire. F or right click for melee. Space to dodge. E to search, hold E at the car to leave. Escape to pause and check controls."></canvas>
 <div id="buttons"></div>
 <div id="status" role="status">Left2Die: Revived</div>
 </main>
@@ -8649,18 +8649,25 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
       const climb=1+sustained*clamp((a.heat-.4)/.6,0,1);
       return g.spread * precision * min(1,a.heat*6) * (1+g.bloom*(a.heat-.66))*(a.focused?.52:1)*climb;
     }
-    function intersection(a,t,g,ux,uz) {
+    function entry(a,t,r,ux,uz,overlap=false) {
       const dx=t.x-a.x,dz=t.z-a.z;
+      if(overlap&&dx*dx+dz*dz<=r*r)return 0;
       const forward=ux*dx+uz*dz,side=ux*dz-uz*dx;
-      const r=t.size+(g.pellets ? .045 : g.velocity ? .14 : g.arc ? 0 : .1);
       if (forward<=0 || side*side>=r*r) return Infinity;
       return max(0,forward-Math.sqrt(r*r-side*side));
     }
-    // Pure sight queries never consume randomness, fire or acquire a lock.
-    // The center line shares wall clipping and actor radii with ballistics.
-    // Closest point on the finite swing sector to the target's body.
+    function intersection(a,t,g,ux,uz) {
+      const r=t.size+(g.pellets ? .045 : g.velocity ? .14 : g.arc ? 0 : .1);
+      return entry(a,t,r,ux,uz);
+    }
+    function weaponReach(a,g){
+      return g.id==='grenade' && a.aimDistance ? clamp(a.aimDistance,.9,g.range) : g.range;
+    }
+    // Flame checks the whole cone by center. A solid swing can also clip
+    // the edge of a body. Both previews use the actual damage test.
     function contact(a,t,g,heading){
       const d=dist(a,t),delta=turn(heading,angle(a,t));
+      if(g.id==='flame')return d<=g.range+t.size && cos(delta)>=cos(g.arc) && nav.clear(a,t);
       const edge=clamp(delta,-g.arc,g.arc);
       const reach=clamp(d*cos(delta-edge),0,g.range);
       const dx=t.x-a.x-sin(heading+edge)*reach,dz=t.z-a.z-cos(heading+edge)*reach;
@@ -8676,17 +8683,17 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
       return {x:a.x,z:a.z,heading,range:g.range,spread:g.arc,points};
     }
     function sight(a=player, heading=a.aimAngle) {
-      const g=a.guns[a.slot],range=g.range,spread=shotSpread(a,g);
+      const g=a.guns[a.slot],range=weaponReach(a,g),spread=shotSpread(a,g);
       const ux=sin(heading),uz=cos(heading);
       const cover=nav.ray(a,ux,uz,range);
-      if(g.arc&&g.id!=='flame'){
+      if(g.arc){
         let hit=null,distance=Infinity;
         for(const t of targets(a)){
           if(!active(t)||t.spawn>.25||!contact(a,t,g,heading))continue;
           const d=max(0,dist(a,t)-t.size);
           if(d<distance){hit=t;distance=d}
         }
-        return {range,spread,distance:hit?distance:cover,hit,wall:!hit&&cover<range,shape:swingShape(a,g,heading)};
+        return {range,spread,distance:hit?distance:cover,hit,wall:!hit&&cover<range,shape:g.id==='flame'?null:swingShape(a,g,heading)};
       }
       let distance=cover,hit=null;
       for (const t of targets(a)) {
@@ -8847,10 +8854,10 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
       }
       const rows=[];
       if (survival) {
-        rows.push(['Money Earned',s.cash],[s.waves+' Waves Completed',125*s.waves*(s.waves+1)],
-          [s.perfectWaves+' Perfect Waves',500*s.perfectWaves],[s.kills+' Kills',s.kills*5]);
+        rows.push(['Money Earned',s.cash],[s.waves+(s.waves===1?' Wave Completed':' Waves Completed'),125*s.waves*(s.waves+1)],
+          [s.perfectWaves+(s.perfectWaves===1?' Perfect Wave':' Perfect Waves'),500*s.perfectWaves],[s.kills+(s.kills===1?' Kill':' Kills'),s.kills*5]);
       } else if (dm) {
-        rows.push(['Money Earned',s.cash],[player.kills+' Kills',player.kills*50]);
+        rows.push(['Money Earned',s.cash],[player.kills+(player.kills===1?' Kill':' Kills'),player.kills*50]);
         if (win) rows.push(['Victory Bonus',1000]);
       } else if (!tutorial) {
         rows.push(['Money Collected',s.cash]);
@@ -9213,38 +9220,53 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
         emit('deflect',q,{actor:a,weapon:g.id,angle:q.angle});
       }
     }
+    function advanceShot(shot,dt) {
+      const speed=hypot(shot.vx,shot.vz);
+      const ux=shot.vx/(speed||1),uz=shot.vz/(speed||1);
+      const travel=dt*speed,clearance=1e-6;
+      const wall=nav.ray(shot,ux,uz,travel+clearance);
+      let end=wall<=travel?max(0,wall-clearance):travel;
+      // Sweep to the same body surface as the sight, clipped to cover.
+      // Endpoint sampling lost grazing hits and moved explosions into crowds.
+      const hits=[];
+      for(const a of targets(shot.owner)){
+        if(!active(a)||a.spawn>.25||shot.struck.has(a))continue;
+        const d=entry(shot,a,a.size+.14,ux,uz,true);
+        if(d<=end&&nav.clear({x:shot.x+ux*d,z:shot.z+uz*d},a))hits.push({a,d});
+      }
+      if(hits.length){
+        hits.sort((a,b)=>a.d-b.d);
+        if(shot.type==='saw'){
+          for(const {a} of hits){
+            shot.struck.add(a);
+            hurt(a,shot.owner,shot.damage,shot.angle,byId.saw.impulse,shot.type,shot.angle+PI);
+          }
+        }else{
+          end=hits[0].d;
+          shot.life=0;
+        }
+      }
+      shot.x+=ux*end;
+      shot.z+=uz*end;
+      if(!shot.life||wall>travel)return;
+      if(!shot.bounces){shot.life=0;return}
+      // Reflect after resolving the incoming segment. Spend the leftover
+      // distance on the return leg so ricochets keep pace at any frame rate.
+      const probe=clearance*2;
+      const hitX=ux&&nav.ray(shot,ux,0,probe)<probe,hitZ=uz&&nav.ray(shot,0,uz,probe)<probe;
+      if(hitX||!hitZ)shot.vx*=-1;
+      if(hitZ||!hitX)shot.vz*=-1;
+      shot.angle=atan2(shot.vx,shot.vz);
+      shot.bounces--;
+      if(travel>wall)advanceShot(shot,(travel-wall)/speed);
+    }
     function projectiles(dt) {
       for (const shot of s.shots) {
-        const step=min(dt,shot.life);
-        const dx=shot.vx*step, dz=shot.vz*step;
-        const fraction=nav.ray(shot,dx,dz,1);
-        // Resolve just on the near side of the surface so a rocket hitting
-        // solid cover can still damage actors on that side.
-        const along=fraction===1?1:max(0,fraction-.001);
-        shot.x+=dx*along;
-        shot.z+=dz*along;
+        advanceShot(shot,min(dt,shot.life));
         shot.life-=dt;
         if (shot.type==='grenade'||shot.type==='spit') {
           const t=clamp(1-shot.life/shot.duration,0,1);
           shot.y=1.05*(1-t)+4*t*(1-t);
-        }
-        if (fraction<1 && shot.bounces>0) {
-          const hitX=nav.ray(shot,dx,0,1)<1, hitZ=nav.ray(shot,0,dz,1)<1;
-          if (hitX || !hitZ) shot.vx*=-1;
-          if (hitZ || !hitX) shot.vz*=-1;
-          shot.angle=atan2(shot.vx,shot.vz);
-          shot.bounces--;
-        } else if (fraction<1) shot.life=0;
-        for (const a of targets(shot.owner)) {
-          if (!active(a) || a.spawn>.25 || dist(a,shot)>a.size+.14 ||
-              shot.struck.has(a) || !nav.clear(shot,a)) continue;
-          if (shot.type==='saw') {
-            shot.struck.add(a);
-            hurt(a,shot.owner,shot.damage,shot.angle,byId.saw.impulse,shot.type,shot.angle+PI);
-          } else {
-            shot.life=0;
-            break;
-          }
         }
         if (shot.life<=0 && shot.radius) blast(shot.owner,shot,shot.radius,shot.damage,shot.type);
       }
@@ -9326,8 +9348,7 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
       if(strike)a.strike={...strike,until:s.time+a.attack,weapon:g.id};
       emit('fire',a,{actor:a,weapon:g.id,angle:a.angle,kick:g.kick,strike});
       if (g.velocity) {
-        const reach=g.id==='grenade' && a.aimDistance ? clamp(a.aimDistance,.9,g.range) : g.range;
-        launch(a,g.id,a.angle,g.velocity,reach,power,g.blast);
+        launch(a,g.id,a.angle,g.velocity,weaponReach(a,g),power,g.blast);
         return;
       }
       const victims=targets(a).filter(t=>active(t) && t.spawn<=.25 && dist(a,t)<=g.range+t.size+.1 && nav.clear(a,t));
@@ -9335,7 +9356,7 @@ root.RoadLots={pools,kits,select,plan,layout,preview,draw};
         if (g.roadOnly&&g.slot===0&&g.mass>=1||g.id==='bat'||g.id==='machete'||g.id==='blade'||journey&&g.id==='chainsaw') deflect(a,g);
         for (const t of victims) {
           const dir=angle(a,t);
-          if (strike?!contact(a,t,g,strike.heading):cos(dir-a.angle)<cos(g.arc)||dist(a,t)>g.range+t.size) continue;
+          if (!contact(a,t,g,a.angle)) continue;
           // A square bat strike can floor a target. Glancing hits at the
           // sides of the arc shove, without flattening the entire pack.
           const shove=g.id==='bat'&&cos(dir-a.angle)<.94?g.impulse*.91:g.impulse;
@@ -10150,7 +10171,7 @@ window.Sound=(()=>{
   }
   let blastUntil=0,dipUntil=0,chain=0,chainAt=-Infinity,alarmed=false,magWarning=false;
   let ambienceIn=1.25,pumpIn=0,fightUntil=0,dipDepth=1;
-  let driven=null,focusHeld=false,starter=null;
+  let driven=null,focusHeld=false,starter=null,lot=null;
   function releaseStarter(){
     if(starter&&voices.has(starter))starter.stop();
     starter=null;
@@ -10187,7 +10208,7 @@ window.Sound=(()=>{
   // Integer cycles keep both the ignition pulses and the sprocket seamless.
   let sawMotor=null;
   function startSaw(){
-    if(sawMotor||!ac||muted||paused||mode!=='running')return;
+    if(sawMotor||!ac||muted||!level||paused||mode!=='running')return;
     let buffer=samples.get('chainMotor');
     if(!buffer){
       buffer=ac.createBuffer(1,24000,24000);
@@ -10204,10 +10225,10 @@ window.Sound=(()=>{
       }
       samples.set('chainMotor',buffer);
     }
-    const src=ac.createBufferSource(),level=gain(world,0);
-    src.buffer=buffer;src.loop=true;src.playbackRate.value=.39;src.connect(level);
-    src.onended=()=>{src.disconnect();level.disconnect()};
-    src.start();sawMotor={src,level,rev:0,bite:0,stage:''};
+    const src=ac.createBufferSource(),bus=gain(world,0);
+    src.buffer=buffer;src.loop=true;src.playbackRate.value=.39;src.connect(bus);
+    src.onended=()=>{src.disconnect();bus.disconnect()};
+    src.start();sawMotor={src,level:bus,rev:0,bite:0,stage:''};
     playVoice('sawPull',.57,1,null,'sawPull',.5);
   }
   function stopSaw(immediate=false){
@@ -10245,7 +10266,7 @@ window.Sound=(()=>{
     reloads.clear();warnings.clear();last.clear();
     chain=0;chainAt=-Infinity;alarmed=magWarning=false;
     ambienceIn=1.25;pumpIn=fightUntil=0;dipDepth=1;
-    driven=null;focusHeld=false;starter=null;
+    driven=null;focusHeld=false;starter=null;lot=null;
     if(ac){blastUntil=dipUntil=0;world.gain.cancelScheduledValues(ac.currentTime);set(world.gain,1)}foot=0;murmur=1;drip=0;
   }
   function unlock(){
@@ -10281,7 +10302,11 @@ window.Sound=(()=>{
     }
     if(!paused&&ac.state==='suspended')ac.resume().catch(()=>{});
   }
-  function mute(value){muted=!!value;if(muted){driven=null;releaseStarter();stopSaw(true)}if(muted||!level)stopDrive();if(ac)set(master.gain,muted?0:level,.01)}
+  function mute(value){
+    muted=!!value;
+    if(muted||!level){driven=null;releaseStarter();stopSaw(true);stopDrive()}
+    if(ac)set(master.gain,muted?0:level,.01)
+  }
   function volume(v){if(Number.isFinite(v)){level=clamp(v);mute(muted)}return level}
   function pause(value=true){
     paused=!!value;
@@ -10722,6 +10747,11 @@ window.Sound=(()=>{
       case 'empty':
         metal(0,.84,.33);tone(.012,.089,.16,474,307);
         noise(.031,.066,.23,3990,906);break;
+      case 'dry':
+        // The slide locks back after the report. A lower second click
+        // distinguishes the last reserve round from an ordinary reload.
+        metal(.078,.98,.55);noise(.076,.096,.28,4800,790);
+        metal(.171,.58,.51);tone(.173,.105,.22,355,155);break;
       case 'shell':
         metal(0,1.26,.48);metal(.036,.69,.31);tone(.023,.074,.17,372,151);break;
       case 'rack':
@@ -10814,12 +10844,16 @@ window.Sound=(()=>{
       case 'dirt0':case 'dirt1':case 'dirt2':
       case 'grass0':case 'grass1':case 'grass2':
       case 'asphalt0':case 'asphalt1':case 'asphalt2':
+      case 'rug0':case 'rug1':case 'rug2':
       case 'wood0':case 'wood1':case 'wood2':{
         // Short, unpitched boot pressure. The surface carries the attack and release.
         const toe=.041+rand()*.021,k=.91+rand()*.18;
         noise(0,.105,.56,485*k,126,3.8,.004);
         noise(.009,.091,.23,263,115,3,.009);
-        if(name.startsWith('grass')){
+        if(name.startsWith('rug')){
+          noise(.011,.116,.15,840*k,248,3,.015);
+          noise(toe,.068,.11,1310,420,3,.009);
+        }else if(name.startsWith('grass')){
           noise(.003,.153,.22,1770,520,3,.019);
           for(let i=0;i<8;i++)noise(.012+rand()*.114,.061,.075,2900+rand()*1900,980,3,.009);
         }else if(name.startsWith('dirt')){
@@ -10857,6 +10891,9 @@ window.Sound=(()=>{
         noise(0,.91,.26,620,4100,1.3,.29);
         throat(.065,.89,.40,74,205,.35);
         noise(.61,.35,.2,1100,2560,1.75,.14);break;
+      case 'choke':
+        throat(.002,.165,.51,207,69,.04);
+        noise(0,.105,.32,2050,315,4);break;
       case 'screech':
         throat(0,.68,.53,248,137,.045);
         throat(.026,.51,.29,412,247,.077);
@@ -11000,7 +11037,7 @@ window.Sound=(()=>{
     playVoice(ui[name]||name,name==='click' ? .66:.89,1,null,name,.044,true);
   }
   function emit(e,s){
-    if(!ac||muted||paused)return;
+    if(!ac||muted||!level||paused)return;
     if(s?.player)listener=s.player;
     const a=e.actor, player=a===listener, at=a||e;
     const gun=e.weapon||a?.weapon,find=window.Sim?.byId?.[gun];
@@ -11017,7 +11054,8 @@ window.Sound=(()=>{
         stopSaw();
         releaseStarter();playVoice('drive',.84,1,null,'ignition',.37,false,true);break;
       case 'roadJob':
-        playVoice('job',.83,1,null,'job',.32,false,true);break;
+        if(playVoice('job',.83,1,null,'job',.32,false,true))prioritize(.21,.69);
+        break;
       case 'roadWarn':{
         // RoadStop currently publishes warning text, without a severity field.
         const imminent=/^(Incoming horde|Horde closing|Brute on)/.test(e.text||'');
@@ -11068,7 +11106,9 @@ window.Sound=(()=>{
           driven=motor?{gun,intensity:ramp,idle:0}:null;
           if(custom?.slot===0||gun==='bat'||gun==='machete'||gun==='blade'||a.guns?.[a.slot]?.cap===0)break;
           const remaining=a.ammo?.[a.slot],cap=a.guns?.[a.slot]?.cap;
-          if(remaining===0)playVoice('empty',.34,.89,a);
+          if(remaining===0&&a.reserve?.[a.slot]===0&&a.slot<2)
+            playVoice('dry',.78,1,a,'dry',.23,false,true);
+          else if(remaining===0)playVoice('empty',.34,.89,a);
           if(!magWarning&&cap>=5&&remaining>0&&remaining<=Math.max(1,Math.round(cap*.16))){
             magWarning=true;playVoice('low',.57,.94,a,'low',.39,false,true);
           }
@@ -11150,6 +11190,12 @@ window.Sound=(()=>{
           if(killed&&!a?.hero&&ac.currentTime>=dipUntil)playVoice(infectedVoice('death'),.46,size,at,'death',.47);
         }
         break;
+      case 'silenced':
+        // Interrupt the inhalation as soon as the simulator confirms the hit.
+        if(voices.has(warnings.get(a)))warnings.get(a).fadeOut();
+        warnings.delete(a);
+        playVoice('choke',.78,1,at,'choke',.14,false,true);
+        break;
       case 'screech':
         playVoice('screech',.89,1,at,'screech',.3,false,true);
         prioritize(.32,.56);break;
@@ -11179,13 +11225,13 @@ window.Sound=(()=>{
       case 'dodge':playVoice('roll',.94,1,at);break;
       case 'dodgeReady':if(player)playVoice('insert',.28,1.7,a);break;
       case 'pickup':{
-        if(e.item==='super'&&s?.road){
-          // A full gauge already emits 'ready'. Partial charge gets a
-          // lighter pickup sound so it never promises an unavailable saw.
-          if(a?.charge<1)playVoice('chime',.52,.83,at,'take-super',.18);
+        if(e.item==='super'){
+          // Every mode emits 'ready' at full charge. In missions a drop
+          // only fills part of the meter, just like a roadside pickup.
+          if(a?.charge<1||!player)playVoice('chime',.52,.83,at,'take-super',.18);
           break;
         }
-        const reward={cash:'coin',ammo:'pack',health:'mend',armor:'armor',super:'charged'}[e.item]||'chime';
+        const reward={cash:'coin',ammo:'pack',health:'mend',armor:'armor'}[e.item]||'chime';
         playVoice(reward,.78,1,at,'take-'+reward,.13);break;
       }
       case 'wave':playVoice('super',.77,.75);break;
@@ -11207,7 +11253,28 @@ window.Sound=(()=>{
     [farmTrack(-11.8,-15,10,20),farmTrack(18,5,12,5),1.34],
     [farmTrack(.91,-1,1,4.5),farmTrack(-19,6,8.28,8.59),1.2]
   ];
+  // Long routes replace the entire legacy arena. Mirror RoadLots.draw's
+  // seeded floor plan once per stop, including the paths between rooms.
+  function lotAcoustics(site){
+    if(!site||!window.RoadLots)return null;
+    const {key,plots,links}=window.RoadLots.plan(site);
+    const rural=['farm','wild','crypt','lodge'].includes(key);
+    const rugs=['homes','lodge','arcade','bureau'].includes(key);
+    const floor=key==='wild'?'grass':key==='farm'?'dirt':
+      key==='homes'||key==='lodge'?'wood':'tile';
+    const rooms=plots.filter(p=>p.inside);
+    return {rural,floorAt(x,z){
+      if(z>=8)return 'asphalt';
+      for(const p of rooms){
+        const u=Math.abs(x-p.x),v=Math.abs(z-p.z);
+        if(u<=4&&v<=4)return rugs&&u<=2&&v<=1.45?'rug':floor;
+      }
+      for(const p of links)if(Math.abs(x-p.x)<=1&&Math.abs(z-p.z)<=4)return floor;
+      return rural?'grass':'asphalt';
+    }};
+  }
   function surface(map,x,z){
+    if(lot)return lot.floorAt(x,z);
     if(map===0){
       if(x>=-6.8&&x<=13.68&&z>=-6.6&&z<=6.2)return 'tile';
       return x>=-7.04&&x<=14.36&&z>6.2&&z<15.4?'wet':'asphalt';
@@ -11229,10 +11296,11 @@ window.Sound=(()=>{
     if(run!==s){
       if(run)resetVoices();
       run=s;
+      lot=lotAcoustics(s.road?.site);
     }
     const p=listener=s.player;
     if(p.hp>p.maxHp*.42)alarmed=false;
-    if(muted||mode==='results')return;
+    if(muted||!level||mode==='results')return;
     if(starter&&!s.road?.hold)releaseStarter();
     if(s.road?.departing)return;
     updateSaw(dt,p);
@@ -11249,21 +11317,23 @@ window.Sound=(()=>{
     }
     const edge=Math.min(p.x+6.83,13.7-p.x,p.z+6.65,6.25-p.z);
     const barn=s.map===2&&p.x>=-10&&p.x<4.45&&p.z>=-9.3&&p.z<5.25;
-    const target=s.map===0?clamp(.52+edge*.32):s.map===1?clamp(.5+(13-Math.abs(p.z))*.4):barn?.57:0;
+    const ground=lot?.floorAt(p.x,p.z);
+    const target=lot?(ground==='asphalt'||ground==='grass'?0:lot.rural?.57:1):
+      s.map===0?clamp(.52+edge*.32):s.map===1?clamp(.5+(13-Math.abs(p.z))*.4):barn?.57:0;
     indoor+=(target-indoor)*(1-Math.exp(-5*dt));
     const busy=ac.currentTime<Math.max(fightUntil,dipUntil)||voices.size>=10;
     const wind=.058+.016*Math.sin((s.time||0)*1.04)+.008*Math.sin((s.time||0)*2.8);
-    const air=s.map===0?.093-.056*indoor:s.map===1?.046:wind*(1-indoor*.52);
+    const air=lot?wind*(1-indoor*.52):s.map===0?.093-.056*indoor:s.map===1?.046:wind*(1-indoor*.52);
     set(storm.gain,air*(busy?.48:1),busy?.055:.27);
-    set(roof.frequency,s.map===0?6600-5900*indoor:s.map===1?385:1250-750*indoor,.12);
+    set(roof.frequency,lot?1250-750*indoor:s.map===0?6600-5900*indoor:s.map===1?385:1250-750*indoor,.12);
     set(reverb.gain,(.024+.097*indoor)*(busy?.63:1),.1);
-    if(s.map===0&&indoor<.75&&!busy&&(drip-=dt)<=0){
+    if(!lot&&s.map===0&&indoor<.75&&!busy&&(drip-=dt)<=0){
       drip=.23+rand()*.72;
       playVoice('drip',.11+rand()*.123,.79+rand()*.57,{x:p.x+rand()*9-4.5,z:p.z+rand()*4-2});
     }
     if(mode==='running'&&!p.down&&(ambienceIn-=dt)<=0){
       if(!busy){
-        const detail=s.map===0?'awning':s.map===1?'freezer':'sheaves';
+        const detail=lot?(lot.rural?'sheaves':'freezer'):s.map===0?'awning':s.map===1?'freezer':'sheaves';
         const source={x:p.x+(rand()<.5?-1:1)*(1.7+rand()*2),z:p.z-2};
         playVoice(detail,s.map===0?.17-.07*indoor:.19,.84+.25*rand(),source,'air',3);
         ambienceIn=5.2+rand()*6.3;
@@ -11287,7 +11357,7 @@ window.Sound=(()=>{
         const ground=surface(s.map,x,z);
         lastStep=(lastStep+1+Math.floor(rand()*2))%3;
         const mask=ac.currentTime<blastUntil||sawMotor?.rev>0?.44:1;
-        const weight=mask*(busy?.68:1)*(.11+.104*clamp(speed/4.5))*(.94+rand()*.10);
+        const weight=mask*(ground==='rug'?.74:1)*(busy?.68:1)*(.11+.104*clamp(speed/4.5))*(.94+rand()*.10);
         playVoice(ground+lastStep,weight,1+stepSide*.026,{x,z},'boot',.12);
       }
     }else foot=.67;
@@ -11306,7 +11376,10 @@ window.Sound=(()=>{
     for(const enemy of s.enemies||[]){
       if(enemy.hero||enemy.hp<=0||enemy.spawn>.1||enemy.wind||enemy.attack)continue;
       const u=enemy.x-p.x,v=enemy.z-p.z,d=Math.hypot(u,v);
-      if(d>3.88)flankers.delete(enemy);
+      if(d>3.88||enemy.knockdown>0||enemy.alertUntil<=s.time){
+        flankers.delete(enemy);
+        continue;
+      }
       if(d<dist&&u*dx+v*dz<.1*d&&!flankers.has(enemy)){
         // Nearby through a diner wall is not an imminent flank.
         let blocked=false;
@@ -13988,17 +14061,17 @@ window.Paint=(()=>{
   c.restore()
  }
  const hunts={fierce:'fierce',brute:'brutes',spitter:'spitters',fatty:'fatties',burning:'burning'};
- function mission(s){
+ function mission(s,o){
   const p=s.player,dm=s.kind==='dm',timed=s.kind==='time',tut=s.kind==='tutorial',wave=s.kind==='wave',range=s.mode==='range';
   const left=Math.max(0,Math.ceil(s.remaining));
   const sub=range?'Firing range':wave?(s.mode==='coop'?'Co-op    /    ':'')+'Wave '+String(s.wave).padStart(2,'0'):chapter(s);
-  let message=left+' left';
+  let message=(s.goal-left)+' / '+s.goal+' kills';
   if(hunts[s.kind]){
    const name=left===1?({brute:'brute',fatty:'fatty',spitter:'spitter'})[s.kind]:null;
    message=left+' '+(name||hunts[s.kind])+' left'
   }
   if(dm)message=p.kills+' / '+s.goal+' kills';
-  if(tut)message=s.waypoint?'Follow the arrow':p.slot===2?'Use the chainsaw':p.charge>=1?'Equip your super':'Aim and fire';
+  if(tut)message=s.waypoint?'Follow the arrow':p.slot===2?'Use the chainsaw':p.charge>=1?(o.touch?'Tap your super':(o.gamepad?'Y':'3')+'  Equip super'):'Aim and fire';
   if(timed)message='Survive  '+timecode(left);
   if(s.nextWaveIn>0)message='Starts in '+Math.ceil(s.nextWaveIn);
   if(range)message=s.kills+(s.kills===1?' Kill':' Kills');
@@ -14011,7 +14084,7 @@ window.Paint=(()=>{
   }
   label(sub,650,30,21,yellow,'center',211);
   display(message,650,69,39,accent===red?red:ivory,'center',280);
-  if(!tut)meter(525,97,250,5,1-left/s.goal,accent);
+  if(!tut&&!range&&s.goal>0)meter(525,97,250,5,1-left/s.goal,accent);
  }
  function wallet(s,pad,f){
   c.save();c.translate(pad,0);
@@ -14035,7 +14108,7 @@ window.Paint=(()=>{
    const ammo=p.ammo[i],stock=p.reserve[i],empty=!ammo&&!stock,reloading=active&&p.reload>0;
    const width=ww+(active&&wide?45:0),x=650-1.5*ww-gap-(wide?22.5:0)+(ww+gap)*i+(wide&&i>p.slot?45:0);
    const top=active?803-f.equip*7:827;
-   const accent=i===0&&p.swingWeapon===id?yellow:empty?red:ready?'#65edfd':active?yellow:'#70859b';
+   const accent=i===0&&p.swingWeapon===id?yellow:ready?ice:!special&&gun.cap&&empty?red:active?yellow:'#70859b';
    c.save();
    if(ready){c.shadowColor='#4fdcfc';c.shadowBlur=7+4*pulse}
    ribbon(x,top,width,950-top,accent,active?'#142942f9':'#071326ed');c.shadowBlur=0;
@@ -14056,7 +14129,7 @@ window.Paint=(()=>{
     meter(x+18,932,width-39,6,p.charge,ready?'#65edfd':yellow);
    }else if(gun.cap){
     const qty=Number.isFinite(stock)?stock:'∞';
-    display(empty?'Empty':ammo+' / '+qty,middle,910,32,empty?red:reloading?yellow:ivory,'center',width-34);
+    display(reloading?'Reloading':empty?'Empty':ammo+' / '+qty,middle,910,32,empty?red:reloading?yellow:ivory,'center',width-34);
     meter(x+18,932,width-39,6,reloading?1-p.reload/p.reloadTime:ammo/gun.cap,reloading?yellow:ammo/gun.cap<=.2?red:ivory,gun.cap>12||reloading?1:gun.cap);
    }else{
     display('Melee',middle,915,26,ivory,'center',width-32);
@@ -14140,6 +14213,12 @@ window.Paint=(()=>{
   if(!cd)arrows(u+119,y+29,ivory,.58);
   display(cd?'Dodge   '+(Math.ceil(cd*10)/10).toFixed(1)+'s':'Dodge',u+219,y+29,28,ivory,'right',cd?117:77);
   meter(u+14,y+51,207,4,cd?1-cd/p.dodgeMax:1,yellow);
+  if(p.slot===1&&!p.down){
+   const active=!!p.swingWeapon,empty=!p.ammo[1]&&!p.reserve[1];
+   ribbon(u,y-61,235,49,active||empty?yellow:steel);
+   keycap(gamepad?'RS':keys?.auto||'F',u+11,y-53,60,31,active||empty);
+   display(gamepad?'Press for melee':'Quick melee',u+217,y-37,25,active||empty?yellow:ivory,'right',135);
+  }
   if(!p.guns[p.slot].cap||!p.reserve[p.slot])return;
   const x=1078+pad,available=p.ammo[p.slot]<p.guns[p.slot].cap;
   ribbon(x,y,190,62,available?yellow:'#7890a7');
@@ -14591,20 +14670,36 @@ window.Paint=(()=>{
    poly(n<level?color:'#3b5068',[a,y,a+12,y,a+9,144,a-3,144]);
   }
  }
- function roadHeader(s,o,f){
+ // Treat the job and the shortcut as alternatives. The navigation cue,
+ // destination badge and objective always follow the same active step.
+ function roadGoal(s){
+  const r=s.road,p=s.player;
+  const job={battery:'Battery',breaker:'Breaker',radio:'Radio',pump:'Pump',rescue:'Survivor',siphon:'Fuel'}[r.kind]||r.jobBox.name;
+  const pump=r.kind==='pump'&&r.jobBox.open&&!r.jobDone;
+  if(pump)return {target:r.jobBox,tag:job,title:r.powered?'Defend the pump':'Return to the circle',
+   note:(r.powered?'Stay inside':'Pump paused')+'  ·  '+Math.floor(r.pump)+' / 20s',accent:r.powered?green:ice,pump};
+  if(r.follower&&r.target===r.follower)return {target:r.follower,tag:'Survivor',title:'Regroup with survivor',note:'Stay close to lead them out',accent:ice};
+  const battery=r.cargo.includes('battery');
+  if(r.canBank||battery||r.follower){
+   // The center of the vehicle is solid. Aim for a walkable side door.
+   const door=r.door||r.doors.reduce((a,b)=>Math.hypot(p.x-a.x,p.z-a.z)<Math.hypot(p.x-b.x,p.z-b.z)?a:b);
+   const title=r.follower?'Escort to the car':battery?'Bring battery to car':'Return to the car';
+   const note=r.follower?'Bring them to a side door':battery?'Deliver at either side door':
+    r.siphon?'Fuel secured':r.jobDone?'Job complete  ·  Board at door':'Supplies secured  ·  Job optional';
+   return {target:door,tag:'Car',title,note,accent:yellow,boarding:true};
+  }
+  const title={battery:'Find the battery',breaker:'Reset the breaker',radio:'Use the radio',rescue:'Reach the survivor',pump:'Start the pump',siphon:'Take the fuel can'}[r.kind]||r.job||r.jobBox.name;
+  return {target:r.jobBox,tag:job,title,accent:ice,note:r.siphon?'Bring fuel back to the car':
+   r.required?'Required to advance':'Or grab fuel, kit or strongbox'};
+ }
+ function roadHeader(s,o,f,goal){
   const r=s.road,pad=o.pad||0,done=r.canBank;
-  const accent=done?green:yellow;
+  const {title,note,accent,pump}=goal;
   const width=Math.min(485,402+pad*1.5);
   poly('#061224f5',[650-width/2,0,650+width/2,0,635+width/2,92,621+width/2,108,679-width/2,108,665-width/2,92]);
-  label(r.siphon?'Roadside  /  Siphon':'Stop '+String(r.stop).padStart(2,'0')+' / 06   ·   '+place(s),650,28,21,accent,'center',width-65);
-  const pump=r.kind==='pump'&&r.jobBox.open&&!r.jobDone;
-  const active=pump||r.follower||r.cargo.includes('battery');
-  const title=done&&!active?'Return to car':active||r.siphon?s.objective:r.job||r.jobBox.name;
-  display(title,650,65,35,ivory,'center',width-52);
-  const note=r.siphon?(done?'Fuel secured':'Fuel needed to drive'):
-   r.jobDone?'Job complete':done?'Loot secured  ·  Job optional':
-   r.required?'Job required to advance':'Or take a kit, fuel or strongbox';
-  const noteColor=done?green:r.required||r.siphon?ice:green;
+  label(r.siphon?'Roadside  /  Siphon':'Stop '+String(r.stop).padStart(2,'0')+' / 06   ·   '+(r.site?.name||place(s)),650,28,21,accent,'center',width-65);
+  display(title,650,65,37,ivory,'center',width-52);
+  const noteColor=done||!r.required&&!r.siphon&&!pump&&!goal.boarding&&!r.follower?green:accent;
   const span=Math.min(width-49,Math.max(223,note.length*12+31));
   poly('#071528f2',[650-span/2,86,650+span/2,86,640+span/2,129,660-span/2,129]);
   label(note,650,105,20,noteColor,'center',span-27);
@@ -14622,11 +14717,12 @@ window.Paint=(()=>{
    else rect(u-7,65,14,3,'#4a647c');
   }
  }
- function roadMarkers(s,o,pulse,f){
+ function roadMarkers(s,o,pulse,f,goal){
   const r=s.road,p=s.player,pad=o.pad||0;
   const occupied=[],[px,py]=World.project(p.x,p.z,1),left=55-pad,right=1245+pad;
   const baseY=r.prompt?650:747;
   function marker(q,id,color,critical=false,high=1.5){
+   const primary=q===goal.target;
    const car=id==='car',door=q===r.door;
    const [sx,sy]=World.project(q.x,q.z,high);
    const dist=Math.hypot(q.x-p.x,q.z-p.z);
@@ -14656,11 +14752,15 @@ window.Paint=(()=>{
     if(!big)return;
     y=py-107;
    }
-   for(const [u,v] of occupied)if(Math.hypot(x-u,y-v)<58){
+   for(const [u,v,tagged] of occupied)if(Math.abs(x-u)<(tagged?132:72)&&Math.abs(y-v)<(tagged?110:72)){
     if(!critical)return;
-    x=Math.min(right,Math.max(left,x+(x<650?74:-74)));
+    // Reserve room for the primary label. Separate secondary badges
+    // along the display edge, without changing their true bearings.
+    if(!onScreen&&Math.abs(Math.cos(angle))>.75){
+     y=Math.max(190,Math.min(baseY,v+(v<440?117:-117)));
+    }else x=Math.min(right,Math.max(left,u+(u<650?139:-139)));
    }
-   occupied.push([x,y]);
+   occupied.push([x,y,primary]);
    if(!onScreen)direction(x+Math.cos(angle)*36,y+Math.sin(angle)*36,angle,color,.78);
    else poly(color,[x-9,y+rad-3,x+9,y+rad-3,x,y+rad+12]);
    ring(x,y,rad+4,ink);ring(x,y,rad+1,color);ring(x,y,rad-2,ink);
@@ -14673,9 +14773,11 @@ window.Paint=(()=>{
     ring(u,y-24,15,ink);ring(u,y-24,12,'#ff7458');
     display('!',u,y-24,21,ink);
    }
-   if(!onScreen&&!door){
-    const my=y+(Math.sin(angle)>.1?-43:43);
-    rect(x-31,my-14,62,28,ink,5);text(Math.ceil(dist)+'m',x,my,22,color,'center',63);
+   if((!onScreen||primary)&&!door&&q!==r.near&&!(goal.pump&&r.powered&&primary)){
+    const my=y+(onScreen&&y>211||!onScreen&&Math.sin(angle)>.1?-46:46);
+    const half=primary?83:32,mx=Math.min(right+45-half,Math.max(left-45+half,x));
+    const name=primary?goal.tag+'  ':'';
+    rect(mx-half,my-15,half*2,30,ink,5);display(name+Math.ceil(dist)+'m',mx,my,23,color,'center',half*2-10);
    }
   }
   if(r.kind==='pump'&&r.jobBox.open&&!r.jobDone){
@@ -14684,11 +14786,26 @@ window.Paint=(()=>{
    for(let i=0;i<=44;i++)c.lineTo(...pointOn(q,i*tau/44,3,.063));
    c.setLineDash([12,10]);edged(col,4,.86);c.restore();
   }
-  const supply=nextSupply(s);
-  if(r.target!==r.car&&r.target!==supply)marker(r.target,r.target.type||'rescue',ice,true,r.target===r.follower||r.target.type==='rescue'?2.52:1.96);
+  const supply=goal.target===r.jobBox&&!goal.pump?nextSupply(s):null;
+  const target=goal.target;
+  // One pair of ground chevrons shows the first navigable turn around
+  // walls, even if the destination is visible on the other side.
+  if(o.guides!==false&&!World.flying&&target!==r.near&&!(goal.pump&&r.powered)&&Math.hypot(p.x-target.x,p.z-target.z)>2){
+   const a=r.steer(p,target);
+   if(Number.isFinite(a)){
+    const [x,y]=World.project(p.x,p.z,.06);
+    const [u,v]=pointOn(p,a,1.8,.06);
+    const angle=Math.atan2(v-y,u-x);
+    c.save();c.translate(u,v);c.rotate(angle);c.globalAlpha=.9;
+    arrows(0,0,ink,.85);arrows(0,0,goal.accent,.67);c.restore();
+   }
+  }
+  if(goal.boarding)marker(target,'car',yellow,true,1.11);
+  else marker(target,target.type||'rescue',goal.accent,true,target===r.follower||target.type==='rescue'?2.52:1.96);
   if(supply)marker(supply,supply.type,green,true,1.41);
   if(r.follower&&r.target!==r.follower)marker(r.follower,'rescue',green,true,2.53);
-  marker(r.door||r.car,'car',yellow,true,r.door?1.11:2.54);
+  if(!goal.boarding)marker(r.door||r.car,'car',yellow,f.ambush,r.door?1.11:2.54);
+  if(goal.boarding&&r.target===r.jobBox&&!r.jobBox.open)marker(r.jobBox,r.jobBox.type,ice,false,1.96);
   for(const t of r.boxes){
    if(t.open||t===r.target||t===supply)continue;
    marker(t,t.type,t.weapon?(Sim.byId[t.weapon].slot?yellow:green):supply&&countsAsLoot(t.type)?green:ivory,false,t.type==='gate'?1.88:1.39);
@@ -14696,13 +14813,24 @@ window.Paint=(()=>{
  }
  function roadCommand(s,o){
   const r=s.road;
-  if(!r.prompt)return;
+  if(!r.prompt||s.player.down||s.player.hp<=0||s.player.roll||s.player.knockdown)return;
   const near=r.near,leave=!near&&r.door,retreat=leave&&!r.canBank;
   const loot=near&&countsAsLoot(near.type)&&!r.required&&!r.canBank;
+  const start=retreat&&!r.releaseRequired&&!r.hold&&r.elapsed<0&&s.time<6;
+  if(start){
+   const keys=o.keyLabels;
+   const move=o.touch||o.gamepad?'Left stick':keys?[keys.up,keys.left,keys.down,keys.right].join(''):'WASD';
+   const interact=o.touch?'Tap':o.gamepad?'B':o.interactKey||'E';
+   ribbon(430,699,440,83,ice);
+   display(move+(o.guides===false?'  ·  Move to the marker':'  ·  Follow the arrows'),650,725,29,ivory,'center',385);
+   label((o.touch?'Tap action':'Press '+interact)+' at the marker to interact',650,760,21,steel,'center',392);
+   if(!o.touch)return;
+  }
   const touchKey=r.releaseRequired?'Lift':leave?'Hold':'Tap';
   const key=o.touch?touchKey:(o.padActive||o.gamepad?'B':o.interactKey||'E');
   const w=leave?463:Math.min(503,Math.max(377,154+r.prompt.length*12));
   const x=650-w/2,y=695,color=retreat?'#ff8f5a':leave||loot?green:ice;
+  if(!start){
   ribbon(x,y,w,93,color);
   const k=x+55,h=y+48;
   ring(k,h,33,'#14283b');ring(k,h,33,'#53657b',4);
@@ -14711,12 +14839,14 @@ window.Paint=(()=>{
   const verb=retreat?'Retreat':r.siphon?'Refuel':r.stop===6?'Reach the ferry':'Advance';
   const tx=x+102,main=r.releaseRequired?r.prompt:leave?(o.touch?'':'Hold to ')+verb:r.prompt;
   display(main,tx,y+33,30,ivory,'left',w-124);
-  const sub=retreat?(r.siphon?'No fuel  ·  Free retry':'No progress  ·  Fuel spent'):
-   leave?((r.siphon?'Fuel secured':r.jobDone?'Job done':'Skip job bonus')+'   /   Cargo '+r.cargo.length+'/'+(r.slots||3)):
+  const sub=leave&&(s.player.fireHeld||s.player.swingWeapon)?'Stop attacking to board':
+   retreat?(r.siphon?'No fuel  ·  Free retry':'No progress  ·  Fuel spent'):
+   leave?(!r.siphon&&!r.jobDone?'Supplies only  ·  No job credit':(r.siphon?'Fuel secured':'Job done')+'   /   Cargo '+r.cargo.length+'/'+(r.slots||3)):
    near?.weapon?((g)=>(g.slot?'Ranged':'Melee')+' · '+g.damage+(g.pellets?' × '+g.pellets:'')+' DMG · '+g.rate+'/s · '+g.range+'m')(Sim.byId[near.weapon]):
    loot?(r.siphon?'Take fuel for the road':'Counts toward this stop'):near?.type==='pump'?'Defend the marked area':
    near===r.jobBox?r.required?'Required job':'Stop objective':'Supplies';
   label(sub,tx,y+67,20,color,'left',w-127);
+  }
   if(o.touch){
    const u=1228+(o.pad||0);
    ring(u,478,57,ink);ring(u,474,54,color);ring(u,474,49,ink);
@@ -14738,15 +14868,16 @@ window.Paint=(()=>{
    if(a>.77)rect(-pad,0,1300+2*pad,974,'rgba(4,12,25,'+clamp((a-.77)/.23)+')');
    c.restore();return;
   }
-  if(sim.road)roadMarkers(sim,o,pulse,f);
+  const goal=sim.road&&roadGoal(sim);
+  if(goal)roadMarkers(sim,o,pulse,f,goal);
   if(o.p2Active&&sim.allies[0])focus(sim,sim.allies[0],o,true);
   const aim=focus(sim,p,o);
   signals(sim,pad,touch,pulse,reduced);
   players(sim,o);
   if(!p.fireHeld&&!p.roll&&!p.reload)objective(sim);
   vitals(sim,pad,f,pulse);
-  if(sim.road)roadHeader(sim,o,f);
-  else{mission(sim);wallet(sim,pad,f)}
+  if(goal)roadHeader(sim,o,f,goal);
+  else{mission(sim,o);wallet(sim,pad,f)}
   partner(sim,o);
   loadout(p,touch,f,pulse,reduced,gamepad,o.keyLabels);
   controls(p,sticks,touch,pad,gamepad,o.keyLabels,o.touchFocus);
@@ -14755,6 +14886,11 @@ window.Paint=(()=>{
   if(sim.mode==='range')rangeButton(p,o);
   cursor(sim,o,aim);
   c.restore();
+ }
+ function resultAction(s){
+  if(!s.result.win)return 'Retry';
+  if(s.mode!=='mission')return 'Replay';
+  return s.map===2&&s.level===20?'Finish':'Next';
  }
  function results(r,s){
   const wave=s.kind==='wave',dm=s.kind==='dm',good=r.win;
@@ -14789,14 +14925,14 @@ window.Paint=(()=>{
   ribbon(780,437,355,137,green,'#123337');
   label('Earned',958,477,22,ivory,'center',286);
   display(money(r.total),958,532,56,green,'center',294);
-  const next=last?'Home':good&&s.mode==='mission'?'Next':good?'Replay':'Retry';
+  const next=resultAction(s);
   let line=good&&s.mode==='mission'?(s.level===10&&s.map<2?['','Store unlocked','Farm unlocked'][s.map+1]:(s.perfect?'Perfect clear':'Mission complete')):'';
   if(good&&s.mode==='mission'&&!last){
    const n=s.level===20?1:s.level+1,j=s.map+(s.level===20?1:0);
    line+='    /    Up next    '+['Diner','Store','Farm'][j]+' '+String(n).padStart(2,'0')+'    •    '+Sim.mission(j,n).objective;
   }else if(last)line='Final mission cleared';
   else if(!wave&&!dm)line=s.objective+'    /    '+Math.max(0,s.remaining)+(s.kind==='time'?' seconds remaining':' remaining');
-  else if(wave)line=s.waves+' waves cleared';
+  else if(wave)line=s.waves+(s.waves===1?' wave cleared':' waves cleared');
   else line='First to 10 kills';
   rect(162,603,977,2,'#31445c');
   const retry=!good&&s.mode==='mission';
@@ -14810,8 +14946,7 @@ window.Paint=(()=>{
     fierce:'Step out of the charge lane and fire across the pack.',
     burning:'Keep clear of burning enemies. Shoot from outside the group.'
    };
-   const advice=s.idleAssist&&!s.shotsFired?'Move while holding '+s.idleAssist+' to fire at nearby enemies.':
-    !s.player.ammo[1]&&!s.player.reserve[1]?'Collect ammo crates before your primary runs dry.':
+   const advice=!s.player.ammo[1]&&!s.player.reserve[1]?'Use quick melee while you look for ammo.':
     tips[s.lastThreat]||tips[s.kind]||'Backpedal while firing. Reload as you round a corner.';
    label(advice,650,668,22,yellow,'center',951);
   }
@@ -14822,7 +14957,7 @@ window.Paint=(()=>{
   }
   c.restore()
  }
- return {radioBeat,ready,c,canvas,img,green,yellow,sprite,text,title,para,rect,plate,grad,panel,btn,dialog,hud,icon,portrait,results};
+ return {radioBeat,ready,c,canvas,img,green,yellow,sprite,text,title,para,rect,plate,grad,panel,btn,dialog,hud,icon,portrait,results,resultAction};
 })();
 
 </script>
@@ -14956,11 +15091,11 @@ window.Menu=(()=>{
   bind('Road Campaign',x,y,w,107,actions.road);
   box(x,442,w,79);
   glyph('go',x+51,482,34,gold);
-  label('Campaign',x+96,482,36,ice,'left',w*.38,true);
+  label('Arcade missions',x+96,482,35,ice,'left',w*.435,true);
   label(actions.next,x+w-34,482,22,dim,'right',w*.41);
-  bind('Campaign',x,442,w,79,actions.mission);
+  bind('Arcade missions',x,442,w,79,actions.mission);
   const half=(w-18)/2;
-  for(const [i,name,key,fn] of [[0,'Survival','skull',actions.survival],[1,'Multiplayer','duo',actions.multi],[2,'Armory','guns',actions.shop],[3,'Range','train',actions.range]]){
+  for(const [i,name,key,fn] of [[0,'Survival','skull',actions.survival],[1,'Local play','duo',actions.multi],[2,'Armory','guns',actions.shop],[3,'Range','train',actions.range]]){
    const u=x+i%2*(half+18),v=537+Math.floor(i/2)*107;
    button(name,u,v,half,90,fn,key)
   }
@@ -14972,8 +15107,8 @@ window.Menu=(()=>{
   });
   rect(x,893,w,2,'#7195ba60');
   const cleared=p.clears.reduce((n,v)=>n+v,0);
-  glyph('star',x+15,931,27,gold);label(cleared+' / 60  CLEARED',x+43,931,22,dim,'left',214);
-  label('$'+p.cash.toLocaleString('en-US'),x+w,931,31,green,'right',238,true)
+  glyph('star',x+15,931,27,gold);label(cleared+' / 60  MISSIONS',x+43,931,22,dim,'left',217);
+  label('Arcade  $'+p.cash.toLocaleString('en-US'),x+w,931,28,green,'right',w-277,true)
  }
  function head(name,back,cash,titleWidth=727){
   backdrop();button('Back',44-pad,43,181,78,back,'back');
@@ -15364,10 +15499,10 @@ window.RoadMenu=(()=>{
   for(let i=0;i<8;i++)rect(89+i*49,244+i%3*4,43,5,ice);
   c.restore()
  }
- function draw({trip:t,pad,screen,hot,inspect,leads,panorama,back,depart,reduced,progress,offer,reply,distance,seconds,resumeDrive,skip,key,pick,apply,next,fresh}){
+ function draw({trip:t,pad,screen,hot,inspect,leads,panorama,back,depart,reduced,progress,offer,reply,distance,seconds,resumeDrive,skip,key,pick,apply,next,fresh,gear}){
   const x=48-pad,w=1300-2*x,r=x+w,rte=t.route,park=t.stage==='park',choose=t.stage==='route',lost=screen==='wreck',done=t.stage==='finished';
   const car=Road.ride(t);
-  const spec=v=>v.fuel+' fuel  •  '+'Chassis '+v.health+'/'+v.hp+'  •  Engine '+v.engine+'/'+v.maxEngine+'  •  R'+v.tier+'  •  '+v.speed+' km/h  •  '+v.slots+' slots';
+  const spec=v=>v.fuel+' fuel  •  '+'Chassis '+v.health+'/'+v.hp+'  •  Engine '+v.engine+'/'+v.maxEngine+'  •  Tier '+v.tier+'  •  '+v.speed+' km/h  •  '+v.slots+' slots';
   const gun=Sim.byId[t.profile.gear[1]].name;
   const quota=Road.quota(t),met=t.jobs>=quota;
   const summary=t.stage==='summary',retreat=summary&&!t.summary.progressed&&(!rte.siphon||!t.summary.fuel);
@@ -15463,6 +15598,31 @@ window.RoadMenu=(()=>{
    }
    return
   }
+  const cyan='#76edff';
+  function actionCard(a,left,y,width,height=90){
+   if(a.enabled)box(left,y,width,height);else card(left,y,width,height);
+   const title=a.key==='upgrade'?'Upgrade '+a.label:a.label;
+   label(title,left+19,y+height*.32,29,a.enabled?ice:dim,'left',width-38,true);
+   label(a.detail,left+19,y+height*.71,23,a.enabled?gold:dim,'left',width-38);
+   if(a.enabled)hot(title,left,y,width,height,()=>apply(a))
+  }
+  if(screen==='gear'){
+   head('Trip supplies',back,t.profile.cash);
+   label('Health  '+Math.ceil(t.hp)+' HP     /     '+t.kits+(t.kits===1?' kit':' kits')+'     /     '+t.fuel+' fuel',x,205,31,ice,'left',w*.48,true);
+   label(gun+'     /     '+t.ammo[1]+' loaded   +   '+t.reserve[1]+' spare',r,205,31,cyan,'right',w*.5,true);
+   const aw=(w-36)/3;
+   Road.actions(t).forEach((a,i)=>actionCard(a,x+i%3*(aw+18),250+Math.floor(i/3)*123,aw,106));
+   label(car.name+(car.damaged?'   /   Limp mode':''),x,550,39,car.damaged?red:gold,'left',w*.4,true);
+   label(spec(car),r,550,24,ice,'right',w*.59);
+   if(choose){
+    const gw=(w-45)/4;
+    Road.garage(t).forEach((a,i)=>actionCard({...a,label:a.label+(a.available?'  $'+a.cost:a.id==='repair'?'  /  Ready':'  /  Fitted')},x+i*(gw+15),600,gw,114));
+   }else label('The garage opens when you choose your next stop.',x,654,30,dim,'left',w);
+   rect(x,769,w,2,'#425c78');
+   label('Road cash and gear stay with this trip.',x,864,28,dim,'left',w*.55);
+   button(park?'Back to car':'Back to routes',r-w*.41,811,w*.41,105,back,'',true);
+   return
+  }
   head(lost?'Left behind':done?'Ferry reached':choose?'Choose a stop':park?'At the car':retreat?'Retreated':rte.siphon?'Refueled':'Stop cleared',back,t.profile.cash,w*.479-243);
   if(!lost)button('Crew status'+(t.crew.points?' +'+t.crew.points:''),x+w*.479,47,w*.172,74,inspect);
   const badge=x+w*.695;
@@ -15483,7 +15643,7 @@ window.RoadMenu=(()=>{
   for(const [i,[name,v,col]] of [['Health',Math.ceil(t.hp),t.hp<35?red:ice],['Fuel',t.fuel,gold],['Kits',t.kits,green],['Stop',num(t.stop)+'/06',ice]].entries()){
    const u=x+w*(.605+i*.111);label(v,u,208,43,col,'center',w*.1,true);label(name,u,262,20,dim,'center',w*.1,true)
   }
-  label(car.name+'   /   '+spec(car)+(car.damaged?'   •   LIMP MODE':''),x,292,19,car.damaged?red:ice,'left',w);
+
   if(choose){
    const routes=Road.choices(t),cw=(w-26*(routes.length-1))/routes.length;
    routes.forEach((q,i)=>{
@@ -15494,7 +15654,7 @@ window.RoadMenu=(()=>{
     if(q.site)RoadLots.preview(c,q.site,u+3,310,cw-6,196);else panorama(q.map,u+3-i*(cw-6)*(zoom-1),310-45*(zoom-1),(cw-6)*zoom,196*zoom);
     c.restore();wash(u+3,310,cw-6,196);
     rect(u+3,310,cw-6,5,i?'#ff7150':gold);
-    rect(u+18,329,171,41,ink,4);label(q.site?q.site.category+' / '+q.risk:q.risk,u+103,350,24,i?red:gold,'center',153,true);
+    rect(u+18,329,190,41,ink,4);label(q.risk+' risk',u+113,350,25,i?red:gold,'center',170,true);
     if(!q.siphon&&(t.contract?.stop===t.stop||(i===1&&t.shortcut===t.stop))){
      rect(u+cw-228,329,210,41,ink,4);
      label(t.shortcut===t.stop?'Shortcut  −'+car.fuel+' fuel':'Job +$'+t.contract.bonus,u+cw-123,350,24,gold,'center',195,true);
@@ -15508,12 +15668,15 @@ window.RoadMenu=(()=>{
      label('Strongbox keys   /   '+Road.ride({vehicle:q.find}).name,u+29,406,23,gold,'left',cw-58,true)
     }
     label(q.name,u+24,465,49,ice,'left',cw-48,true);
-    label('Loot   /   '+q.supply,u+23,534,25,green,'left',cw-46);
-    label((q.siphon?'Task':q.required?'Required':'Job')+'   /   '+q.job+(q.bonus?'   +$'+q.bonus.toLocaleString('en-US'):''),u+23,575,25,q.required?gold:ice,'left',cw-46);
+    label(q.siphon?'Free detour   /   No job credit':'Loot   /   '+q.supply,u+23,568,25,q.siphon?dim:green,'left',cw-46);
+    label((q.siphon?'Task':q.required?'Required':'Job')+'   /   '+q.job+(q.bonus?'   +$'+q.bonus.toLocaleString('en-US'):''),u+23,526,28,q.required?gold:cyan,'left',cw-46);
     const cost=q.siphon?'Fuel run':q.cost+' fuel';
-    if(available)label(q.siphon?'Recover 1 fuel':(t.fuel-q.cost)+' left in tank',u+23,615,23,t.fuel===q.cost?red:dim,'left',cw*.42);
-    label(available?'Drive   •   '+cost+'   →':'Needs '+cost,u+cw-24,615,27,available?gold:red,'right',cw-46,true);
-    if(available)hot(q.name,u,307,cw,339,()=>pick(q));
+    if(available)label(q.siphon?'Recover 1 fuel':(t.fuel-q.cost)+' fuel left',u+23,615,23,t.fuel===q.cost?red:dim,'left',cw*.42);
+    label(available?(q.siphon?'Get fuel   →':'Drive   •   '+cost+'   →'):'Needs '+cost,u+cw-24,615,28,available?gold:red,'right',cw*.51,true);
+    if(available){
+     if(!i){c.strokeStyle=gold;c.lineWidth=3;c.beginPath();c.roundRect(u,307,cw,339,12);c.stroke()}
+     hot(q.name,u,307,cw,339,()=>pick(q))
+    }
    });
   }else{
    const zone=rte?.map??2;
@@ -15526,20 +15689,37 @@ window.RoadMenu=(()=>{
     const band=Math.min(485,photo-36);
     rect(x+18,326,band,78,'#081527f2',6);
     rect(x+18,326,6,78,gold);
-    if(rte.find)label('Strongbox keys   /   '+Road.ride({vehicle:rte.find}).name,x+32,438,24,gold,'left',photo-60,true);
-    label('Return route',x+40,350,24,gold,'left',band-38,true);
+    if(rte.find){rect(x+18,420,band,51,'#081527e6',6);label('Strongbox keys   /   '+Road.ride({vehicle:rte.find}).name,x+40,446,24,gold,'left',band-38,true)}
+    label('Reinforcements',x+40,350,24,gold,'left',band-38,true);
     label(times?'More zombies at '+times[0]+'s and '+times[1]+'s near the car.':'The longer you stay, the more arrive.',x+40,382,22,ice,'left',band-38);
    }
    const u=x+photo+31,d=r-u-26;
-   const title=lost?'Stop failed':done?'Six stops survived':park?rte.siphon?'Emergency fuel':must?'Required job':'Loot or do the job':retreat?'Stop not cleared':rte.siphon?'Fuel recovered':t.summary.status;
+   const title=lost?'Stop failed':done?'Six stops survived':park?rte.siphon?'Emergency fuel':must?'Job required':'Job or supplies':retreat?'Stop not cleared':rte.siphon?'Fuel recovered':t.summary.status;
    label(title,u,361,46,lost?red:gold,'left',d,true);
    const lines=lost?['Your haul stayed behind.','Retry from the parked car.','Fuel has already been paid.']:
      done?['Your car made the last ferry.',t.jobs+' of 6 jobs completed   /   '+t.profile.kills+' kills',Math.ceil(t.hp)+' health   /   '+t.fuel+' fuel   /   '+t.kits+' kits',gun+'   •   '+(t.ammo[1]+t.reserve[1])+' rounds left']:
-     park?[rte.job+(rte.bonus?'   +$'+rte.bonus.toLocaleString('en-US'):''),gun+'    /    '+t.ammo[1]+' + '+t.reserve[1]+' rounds',
-       (key==='Touch'?'Tap the action button':'Tap '+key)+' to search or interact.',
-       (key==='Touch'?'Hold the button':'Hold '+key)+' by the car to leave.',
-       rte.siphon?'Return with the can to refuel.':Sim.finds?.length?'Teal melee case near ammo · Gold gun case near cash':must?'Loot alone won’t clear this stop.':'Fuel, medkit or strongbox also clears this stop.']:t.summary.lines;
-   lines.forEach((s,i)=>label(s,u,419+45*i,26,i===0?ice:dim,'left',d));
+     park?[]:t.summary.lines;
+   if(park&&!lost){
+    const tap=key==='Touch'?'Tap action':'Tap '+key,hold=key==='Touch'?'Hold action':'Hold '+key;
+    const job={battery:'Bring the battery to the car',rescue:'Escort the survivor to the car',breaker:'Reset the circuit breaker',radio:'Use the emergency radio',pump:'Run the pump • Stay close for 20s',siphon:'Pick up the fuel can'}[rte.kind]||rte.job;
+    const rules=[
+     [job+(rte.bonus?'   +$'+rte.bonus.toLocaleString('en-US'):''),cyan],
+     [rte.siphon?'Refuel without using a stop.':must?'Supplies alone won’t clear this stop.':'Or take fuel, a medkit or a strongbox.',must?red:green],
+     [tap+' near a marker to interact.',ice],
+     [hold+' at a car door to leave.',gold]
+    ];
+    rules.forEach(([line,tint],i)=>{
+     const y=419+i*48+(i>1?20:0);
+     rect(u,y-12,7,24,tint);label(line,u+22,y,27,tint,'left',d-22)
+    });
+    rect(u,490,d,2,'#38516f');
+    label(gun+'   /   '+t.ammo[1]+' loaded   +   '+t.reserve[1]+' spare',u,620,23,t.ammo[1]+t.reserve[1]?dim:red,'left',d)
+   }else lines.forEach((s,i)=>{
+    if(!i&&summary&&rte.siphon&&t.summary.fuel){
+     s=t.fuel<car.fuel?'Still short by '+(car.fuel-t.fuel)+' fuel. Take another free run.':'Enough fuel to choose a route.';
+    }
+    label(s,u,419+45*i,26,i===0?ice:dim,'left',d)
+   });
   }
   if(done){
    const history=t.history||[],gap=16,cell=(w-5*gap)/6;
@@ -15567,52 +15747,52 @@ window.RoadMenu=(()=>{
     return
    }
    button(lost?'Retry':'Continue',r-w*.48,743,w*.48,116,lost?depart:next,'go',true);
-   label(lost?'Retry from your paid checkpoint':retreat?'No progress   /   Retry stop '+num(t.stop):rte.siphon?'Back to stop '+num(t.stop):'Haul saved   /   '+gun,x,802,33,retreat?red:ice,'left',w*.49,true);
+   label(lost?'Retry at no extra fuel cost':retreat?'No progress   /   Retry stop '+num(t.stop):rte.siphon?'Back to stop '+num(t.stop):t.stop===6?'Board the ferry':t.jobs>=quota?'Ferry secured   /   Next stop '+num(t.stop+1):'Next stop '+num(t.stop+1)+'   /   '+(quota-t.jobs)+' '+(quota-t.jobs===1?'job':'jobs')+' left',x,802,33,retreat?red:ice,'left',w*.49,true);
    return
   }
-  const actions=Road.actions(t),cols=3,aw=(w-36)/cols;
-  actions.forEach((a,i)=>{
-   const u=x+(i%3)*(aw+18),v=672+Math.floor(i/cols)*94;
-   if(a.enabled!==false)box(u,v,aw,80);else card(u,v,aw,80);
-   label(a.label,u+18,v+27,27,a.enabled===false?dim:ice,'left',aw-36,true);
-   label(a.detail||'',u+18,v+57,21,a.enabled===false?dim:gold,'left',aw-36);
-   if(a.enabled!==false)hot(a.label,u,v,aw,80,()=>apply(a))
-  });
+  const actions=Road.actions(t),aw=(w-36)/3;
   if(park){
-   // Mirror the combat hotbar so a purchase and banked super are visible before disembarking.
+   actionCard(actions[0],x,675,aw);
+   actionCard(actions[1],x+aw+18,675,aw);
+   button('Trip supplies',r-aw,675,aw,90,gear,'guns');
    const cell=w*.55/3,charge=Math.min(1,Math.max(0,t.charge||0));
    t.profile.gear.forEach((id,i)=>{
     const cx=x+cell*(i+.5),ready=i===2&&charge===1;
-    Paint.icon(id,cx,885,Math.min(148,cell-20),50);
+    Paint.icon(id,cx,839,Math.min(156,cell-20),70);
     const cycle=i===0&&t.profile.owned.filter(k=>Sim.byId[k]?.slot===0).length>1;
-    if(cycle)hot('Cycle melee',cx-cell*.48,861,cell*.96,85,()=>apply({run:()=>Road.cycleMelee(t)}));
+    if(cycle)hot('Cycle melee',cx-cell*.48,802,cell*.96,136,()=>apply({run:()=>Road.cycleMelee(t)}));
     const suffix=cycle?'  ↻':i===2?(ready?'  READY':'  '+Math.floor(charge*100)+'%'):'';
-    label(Sim.byId[id].name+suffix,cx,925,23,ready?'#65edfd':ice,'center',cell-14,true);
+    label(Sim.byId[id].name+suffix,cx,906,25,ready?cyan:ice,'center',cell-14,true);
     if(i===2){
-     rect(cx-cell*.43,943,cell*.86,5,'#33475e');
-     if(charge)rect(cx-cell*.43,943,cell*.86*charge,5,ready?'#65edfd':gold);
+     rect(cx-cell*.43,930,cell*.86,6,'#33475e');
+     if(charge)rect(cx-cell*.43,930,cell*.86*charge,6,ready?cyan:gold);
     }
    });
-   button('Step out',r-w*.42,862,w*.42,84,depart,'go',true)
+   button('Step out',r-w*.42,808,w*.42,120,depart,'go',true)
   }else{
-   const rule=t.fuel<car.fuel?'Low fuel. Retrieve the can to reopen the route.':must?'A job is required at every remaining stop.':'Bring back fuel, a medkit or a strongbox, or finish the job.';
-   label(rule,x,956,18,must?gold:ice,'left',w-265);
-   const gw=(w-265)/4;
-   if(Road.crew.canPick(t)&&!t.profile.cash){
-    const id=t.profile.hero,name=Road.crew.profiles[id][0];
-    card(x,865,w-259,78);
-    Paint.portrait(id,x+8,870,68,68);
-    label('Lead  /  '+name,x+94,905,30,ice,'left',w-703,true);
-    button('Choose lead',r-571,865,312,78,leads,'duo',true)
-   }else Road.garage(t).forEach((a,i)=>{
-    const left=x+i*gw;
-    if(a.enabled)box(left,867,gw-9,74);else card(left,867,gw-9,74);
-    label(a.label+'  '+(a.available?'$'+a.cost:a.id==='repair'?'Ready':'Fitted'),left+10,889,23,a.enabled?gold:dim,'left',gw-28,true);
-    label(a.detail,left+10,922,18,a.enabled?ice:dim,'left',gw-28);
-    if(a.enabled)hot(a.label,left,867,gw-9,74,()=>apply(a))
-   });
-
-   button('New trip',r-229,867,229,74,fresh)
+   const siphon=t.fuel<car.fuel,need=quota-t.jobs,remaining=7-t.stop;
+   const rule=siphon?'Need '+(car.fuel-t.fuel)+' more fuel to drive'+(car.damaged?'   /   Limp mode':''):must?'Job required at every remaining stop':met?'Ferry passage secured':'Complete '+need+(t.jobs?' more ':' ')+(need===1?'job':'jobs')+' in '+remaining+' stops to board the ferry';
+   const alt=siphon?'Bring a can back for +1 fuel. Repeat for free until you have '+car.fuel+'.':must?'Finish the job and get back to the car. Supplies alone won’t count.':'Finish the job or grab fuel, a medkit or a strongbox. Get back to the car.';
+   card(x,671,w,126);rect(x,671,7,126,must?red:gold);
+   glyph('car',x+57,734,54,gold);
+   label(rule,x+109,711,36,must?red:gold,'left',w-155,true);
+   label(alt,x+109,760,27,ice,'left',w-155);
+   const event=actions.find(a=>a.key==='event');
+   const id=t.profile.hero;
+   if(Road.crew.canPick(t)){
+    box(x,830,aw,103);
+    Paint.portrait(id,x+14,840,81,81);
+    label('Choose lead',x+109,864,32,ice,'left',aw-137,true);
+    label(Road.crew.profiles[id][0],x+109,903,24,gold,'left',aw-137);
+    hot('Choose lead',x,830,aw,103,leads)
+   }else if(event)actionCard(event,x,830,aw,103);
+   else actionCard(actions[0],x,830,aw,103);
+   box(x+aw+18,830,aw,103);
+   glyph('guns',x+aw+68,881,42,gold);
+   label('Gear & garage',x+aw+108,864,33,ice,'left',aw-110,true);
+   label(car.damaged?'Limp mode • Repair needed':car.name,x+aw+108,904,23,car.damaged?red:dim,'left',aw-110);
+   hot('Gear & garage',x+aw+18,830,aw,103,gear);
+   button('New trip',r-aw,830,aw,103,fresh)
   }
  }
  function status({t,id,key,pad,hot,back,select,apply}){
@@ -15718,7 +15898,7 @@ try{Object.assign(profile,JSON.parse(localStorage.getItem(KEY)||localStorage.get
 // The seven new recruits are available to existing and new Arcade profiles.
 for(const h of Sim.heroes)if(!h.price&&!profile.owned.includes(h.id))profile.owned.push(h.id);
 function save(){try{localStorage.setItem(KEY,JSON.stringify(profile))}catch{toast('Local saving unavailable')}}
-const names=['Diner','Store','Farm'],modes={road:'Road Campaign',range:'Firing range',mission:'Campaign',survival:'Survival',coop:'Co-op survival',deathmatch:'Deathmatch'};
+const names=['Diner','Store','Farm'],modes={road:'Road Campaign',range:'Firing range',mission:'Arcade missions',survival:'Survival',coop:'Co-op survival',deathmatch:'Deathmatch'};
 let screen='home',map=0,level=1,mode='mission',run,tab=1,idx=0,modal,shopFrom,pausedFrom,statsFrom,settingsFrom;
 let pad=0,touch=matchMedia('(pointer:coarse)').matches,toastText='',toastUntil=0,clock=0,dirty=true;
 let deck=[],cursor=-1,keys={},aimPoint,shooting=false,reload=false,dodge=false,slot=-1,sticks={},padPrev={},fireTap=false,autoTap=false;
@@ -15814,7 +15994,7 @@ function roadScreen(){
   key:touch?'Touch':usingPad?'B':bindingLabels().interact,
   pick:r=>{if(!Road.park(trip,r))return;
    if(r.stop===1&&!r.siphon&&trip.radioDone!==1)startDrive();else roadSave('road')},
-  apply:a=>{a.run();roadSave('road')},
+  gear:()=>go('gear'),apply:a=>{if(a.run()!==false)roadSave(screen==='gear'?'gear':'road')},
   next:()=>{const drive=trip.summary?.progressed;if(!Road.advance(trip))return;
    if(!drive||trip.stage==='finished')return roadSave('road');
    startDrive()},
@@ -15878,7 +16058,7 @@ function pause(){if(screen==='running'||screen==='prompt'){pausedFrom=screen;go(
 function resume(){go(pausedFrom)}
 function back(){
  if(modal)return dismiss(false);
- const dest={leads:'road',crew:'road',ratings:'items',road:'home',wreck:'road',bindings:'settings',multi:'home',select:['coop','deathmatch'].includes(mode)?'multi':'home',items:shopFrom,settings:settingsFrom,
+ const dest={gear:'road',leads:'road',crew:'road',travel:'home',layover:'home',ratings:'items',road:'home',wreck:'road',bindings:'settings',multi:'home',select:['coop','deathmatch'].includes(mode)?'multi':'home',items:shopFrom,settings:settingsFrom,
   records:statsFrom,achievements:'records',results:'home'};
  if(screen==='running'||screen==='prompt')pause();
  else if(screen==='paused')resume();
@@ -15912,10 +16092,10 @@ function transition(){
  Menu.backdrop();
  const mission=Sim.mission(map,level,profile.clears[map]);
  const w=1172+pad*2,x=64-pad;
- panorama(map,x,155,w,365);
+ if(mode==='road'&&trip.route.site)RoadLots.preview(c,trip.route.site,x,155,w,365);else panorama(map,x,155,w,365);
  rect(x,516,w,5,gold);
- label(names[map],x,616,86,ice,'left',w*.55,true);
- const line=mode==='road'?trip.route.name+'   /   '+trip.route.job:mode==='mission'?'Mission '+two(level)+'    /    '+mission.objective:modes[mode]||'Training';
+ label(mode==='road'?trip.route.name:names[map],x,616,86,ice,'left',w*.55,true);
+ const line=mode==='road'?'Stop '+trip.stop+' of 6   /   '+trip.route.job:mode==='mission'?'Mission '+two(level)+'    /    '+mission.objective:modes[mode]||'Training';
  label(line,x,704,42,gold,'left',w,true);
  label('Loading',x+w,621,31,dim,'right',215,true)
 }
@@ -16174,8 +16354,8 @@ function controls(x,y,w,h){
  const k=bindingLabels();
  const rows=touch?[['Move','Left stick'],['Aim & fire','Right stick'],['Dodge','Double arrow'],['Focus','Tap crosshair'],['Melee','Melee button'],['Reload','Reload button'],['Swap','Tap a weapon']]:
  usingPad&&!p2Active?[['Move','Left stick'],['Aim','Right stick'],['Fire',profile.trigger?'RT':'Right stick / RT'],['Dodge','A'],['Focus','Hold LT'],['Melee','R3 (stick click)'],['Reload','X'],['Weapons','LB   RB   Y'],['Pause','Start']]:
- [['Move',[k.up,k.left,k.down,k.right].join(' ')+'   /   Arrows'],['Aim & fire','Mouse   /   Click'],['Melee',k.auto+' / RMB'],['Focus','Hold Shift'],['Dodge',k.dodge],['Reload',k.reload],['Weapons','1   2   3   /   '+k.super],['Swap',k.swap+'   /   Wheel'],['Aim & fire','I   J   K   L']];
- if(mode==='road')rows.push(['Search / Leave',touch?'Tap / Hold':usingPad?'B':k.interact]);
+ [['Move',[k.up,k.left,k.down,k.right].join(' ')+'   /   Arrows'],['Aim & fire','Mouse   /   Click'],['Melee',k.auto+' / RMB'],['Focus','Hold Shift'],['Dodge',k.dodge],['Reload',k.reload],['Weapons','1   2   3   /   '+k.super],['Swap',k.swap+'   /   Wheel'],['Keyboard fire','I   J   K   L']];
+ if(mode==='road')rows.push(['Search / Leave',touch?'Tap / Hold':'Tap / Hold '+(usingPad?'B':k.interact)]);
  if(mode==='range')rows.push(['Next gun',touch?'Tap gun name':usingPad?'B':'G']);
  rows.forEach(([a,b],i)=>{
   const t=y+126+i*(h-165)/Math.max(1,rows.length-1);
@@ -16208,15 +16388,15 @@ function paint(){
   const h=112*z;rect(-pad,0,logicalWidth,h,ink);rect(-pad,974-h,logicalWidth,h,ink);
   c.save();c.globalAlpha=z;
   label(mode==='road'&&win?trip.route.name:mode.toUpperCase(),650,57,32,gold,'center',1160,true);
-  label(!win?'Overrun':mode==='road'?'Back in the car':'Mission complete',650,918,58,ice,'center',1150,true);
+  label(!win?'Overrun':mode==='road'?(run.road.canBank?'Back in the car':'Retreated'):mode==='tutorial'?'Training complete':mode==='deathmatch'?'Victory':'Mission complete',650,918,58,ice,'center',1150,true);
   c.restore();return
  }
  if(screen==='home'){
   const m=latest(),n=Math.min(20,profile.clears[m]+1);
-  Menu.home(profile,{road:roadOpen,roadStatus:!trip?'Six stops   /   Three jobs to board':trip.stage==='finished'?'Ferry reached   /   Run complete':'Continue    /    Stop '+two(trip.stop)+' of 06',range:()=>select('range'),mission:()=>select('mission'),next:names[m]+'    /    Mission '+two(n),survival:()=>select('survival'),multi:()=>go('multi'),shop:()=>shop('home'),records,settings,tutorial})
- }else if(['road','wreck','travel','layover'].includes(screen))roadScreen();
+  Menu.home(profile,{road:roadOpen,roadStatus:!trip?'Complete 3 jobs in 6 stops to board the ferry':trip.stage==='finished'?'Ferry reached   /   Run complete':'Continue   /   Stop '+trip.stop+' of 6    •    '+trip.jobs+'/'+Road.quota(trip)+' jobs',range:()=>select('range'),mission:()=>select('mission'),next:names[m]+'    /    Mission '+two(n),survival:()=>select('survival'),multi:()=>go('multi'),shop:()=>shop('home'),records,settings,tutorial})
+ }else if(['road','gear','wreck','travel','layover'].includes(screen))roadScreen();
  else if(screen==='multi'){
-  Menu.head('Local multiplayer',back,profile.cash);
+  Menu.head('Local play',back,profile.cash);
   button('Co-op survival',253,263,794,150,()=>select('coop'),'duo',true,'Team up with a gamepad partner or an AI ally');
   button('Deathmatch',253,460,794,150,()=>select('deathmatch'),'train',false,'Play against three computer opponents')
  }else if(screen==='select')selectScreen();
@@ -16233,8 +16413,8 @@ function paint(){
   if(screen==='results'){
    results(run.result,run);
    hot('Home',160,701,175,111,()=>go('home'));hot('Store',352,701,200,111,()=>shop('results'));
-   hot('Leaderboard',569,701,94,111,records);hot('Achievements',680,701,94,111,()=>{statsFrom='results';go('achievements')});
-   hot(run.result.win?'Next':'Retry',791,701,349,111,advance)
+   hot('Local records',569,701,94,111,records);hot('Achievements',680,701,94,111,()=>{statsFrom='results';go('achievements')});
+   hot(Paint.resultAction(run),791,701,349,111,advance)
   }else{
    hud(run,{},clock,options());
    if(screen==='paused'){
@@ -16244,8 +16424,8 @@ function paint(){
     box(83,404,504,84);
     feelSwitch(83,404,504,84,()=>{toggleFeel();applyPrefs();save()});
     button('Settings',83,502,504,90,settings,'gear');
-    button('Restart',83,606,504,90,()=>mode==='range'?start():ask('Restart this run? Unsaved cash will be lost.',start),'train');
-    button('Main menu',83,710,504,90,()=>mode==='range'?go('home'):ask('Leave this run? Unsaved cash will be lost.',()=>go('home')),'back')
+    button('Restart',83,606,504,90,()=>mode==='range'?start():ask(mode==='road'?'Restart from the car? You lose this attempt’s loot. No extra fuel needed.':'Restart this run? Unsaved cash will be lost.',start),'train');
+    button('Main menu',83,710,504,90,()=>mode==='range'?go('home'):ask(mode==='road'?'Leave this stop? Your trip resumes at the car without this attempt’s loot.':'Leave this run? Unsaved cash will be lost.',()=>go('home')),'back')
     const tip=mode==='road'?(trip.route.siphon?'Bring the fuel can back to the car.':trip.route.required?'Finish the job and return to the car. Retreating costs the fare.':'Return with fuel, a medkit or strongbox, or finish the job. Empty retreats cost fuel.'):mode==='range'?'Switch weapons freely here. Practice rolls through incoming attacks to charge your super.':
       ['Time your roll through an attack to charge your super.','Swing the bat, machete or energy blade to send acid shots back.','Shoot a Fatty as it winds up to catch other zombies in the blast.'][map];
     label(tip,650,870,28,ice,'center',1160+2*pad)
@@ -16365,7 +16545,7 @@ function blur(){resetInput();if(screen==='running')pause()}
 window.addEventListener('blur',blur);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)blur()});
 function preferred(){
- const name=modal?'Accept':{home:'Road Campaign',wreck:'Retry',road:roadPrimary(),leads:'Confirm lead',select:'Play',paused:'Resume',results:run?.result?.win?'Next':'Retry'}[screen];
+ const name=modal?'Accept':{home:'Road Campaign',wreck:'Retry',gear:trip?.stage==='park'?'Back to car':'Back to routes',road:roadPrimary(),leads:'Confirm lead',select:'Play',paused:'Resume',results:run?.result?Paint.resultAction(run):'Retry'}[screen];
  return deck.find(d=>d.name===name)||deck[0]
 }
 function clickKey(){
@@ -16407,8 +16587,9 @@ window.addEventListener('keydown',e=>{
   return
  }
  if(e.code==='Enter'||e.code==='Space'){clickKey();return}
- if(!e.code.startsWith('Arrow'))return;
- const d=['ArrowRight','ArrowDown'].includes(e.code)?1:-1,horizontal=['ArrowRight','ArrowLeft'].includes(e.code);
+ const direction=({KeyW:'ArrowUp',KeyS:'ArrowDown',KeyA:'ArrowLeft',KeyD:'ArrowRight'})[e.code]||e.code;
+ if(!direction.startsWith('Arrow'))return;
+ const d=['ArrowRight','ArrowDown'].includes(direction)?1:-1,horizontal=['ArrowRight','ArrowLeft'].includes(direction);
  if(!modal&&screen==='items'&&horizontal)scrollItems(d);
  else navigate(horizontal?d:0,horizontal?0:d)
 });
